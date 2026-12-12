@@ -33,6 +33,12 @@ internal class LocalDpiSocks(
     val mediaDown = AtomicLong()
     val mediaNoResponse = AtomicLong()
     val adaptiveTimeouts = AtomicLong()
+    val mediaStalls = AtomicLong()
+    val mediaStrong = AtomicLong()
+    val mediaShort = AtomicLong()
+    val tlsUnknown = AtomicLong()
+    val udp443Up = AtomicLong()
+    val udp443Down = AtomicLong()
     fun adaptiveSummary(): String = adaptive?.summary() ?: "Ручной режим"
     val udpCount = AtomicLong()
     val errors = AtomicLong()
@@ -239,6 +245,9 @@ internal class LocalDpiSocks(
             val trial = AtomicReference<AdaptivePolicy.Trial?>(null)
             val helloSentAt = AtomicLong(0)
             val trialBytes = AtomicLong(0)
+            val lastDownAt = AtomicLong(0)
+            val lastUpAt = AtomicLong(0)
+            val outcomeReported = java.util.concurrent.atomic.AtomicBoolean(false)
             val clientEnded = java.util.concurrent.atomic.AtomicBoolean(false)
             val rewarded = java.util.concurrent.atomic.AtomicBoolean(false)
             if (adaptive != null && port == 443) remote.soTimeout = 1000
@@ -247,6 +256,7 @@ internal class LocalDpiSocks(
                     val target = remote.getOutputStream()
                     if (port == 443 && splitOffset > 0) TlsRecordSplit.sendFirst(input, target, splitOffset,
                         onHello = { host ->
+                            if (host == null) tlsUnknown.incrementAndGet()
                             if (TlsRecordSplit.isMediaHost(host)) {
                                 isMedia.set(true)
                                 mediaSessions.incrementAndGet()
@@ -257,7 +267,7 @@ internal class LocalDpiSocks(
                             chosen?.mode ?: 0
                         } else null) { splits.incrementAndGet() }
                     if (trial.get() != null) helloSentAt.set(System.nanoTime())
-                    copyCounted(input, target, tcpUp)
+                    copyCounted(input, target, tcpUp) { lastUpAt.set(System.nanoTime()) }
                     clientEnded.set(true)
                     runCatching { remote.shutdownOutput() }
                 } catch (_: Exception) { clientEnded.set(true); release(remote) }
@@ -268,8 +278,24 @@ internal class LocalDpiSocks(
                 while (!closed) {
                     val n = try { stream.read(buffer) } catch (e: SocketTimeoutException) {
                         val sent = helloSentAt.get()
-                        if (sent > 0 && trialBytes.get() == 0L && System.nanoTime() - sent >= 12_000_000_000L) {
+                        val now = System.nanoTime()
+                        val t = trial.get()
+                        val total = trialBytes.get()
+                        if (sent > 0 && total == 0L && now - sent >= 12_000_000_000L) {
                             adaptiveTimeouts.incrementAndGet()
+                            if (t != null && outcomeReported.compareAndSet(false, true)) adaptive?.failure(t)
+                            break
+                        }
+                        // A TLS reply alone is not evidence that a video request completed.
+                        // Report a stalled low-volume media connection once, without replaying it.
+                        val downAt = lastDownAt.get()
+                        val upAt = lastUpAt.get()
+                        if (t?.group == "media" && sent > 0 && total in 1 until t.threshold &&
+                            now - maxOf(sent, downAt, upAt) >= 18_000_000_000L &&
+                            upAt > downAt && !clientEnded.get() &&
+                            outcomeReported.compareAndSet(false, true)) {
+                            mediaStalls.incrementAndGet()
+                            adaptive?.failure(t)
                             break
                         }
                         continue
@@ -281,18 +307,24 @@ internal class LocalDpiSocks(
                         if (responded.compareAndSet(false, true)) mediaResponded.incrementAndGet()
                         mediaDown.addAndGet(n.toLong())
                     }
+                    lastDownAt.set(System.nanoTime())
                     val total = trialBytes.addAndGet(n.toLong())
                     val t = trial.get()
                     if (t != null && total >= t.threshold && rewarded.compareAndSet(false, true)) {
-                        adaptive?.success(t)
+                        if (t.group == "media") mediaStrong.incrementAndGet()
+                        if (outcomeReported.compareAndSet(false, true)) adaptive?.success(t)
                     }
                 }
                 out.flush()
             } finally {
-                if (!closed && !clientEnded.get() && helloSentAt.get() > 0 && trialBytes.get() == 0L) {
+                if (!closed && !clientEnded.get() && helloSentAt.get() > 0 && trialBytes.get() == 0L &&
+                    outcomeReported.compareAndSet(false, true)) {
                     trial.get()?.let { adaptive?.failure(it) }
                 }
-                if (isMedia.get() && !responded.get()) mediaNoResponse.incrementAndGet()
+                if (isMedia.get()) {
+                    if (!responded.get()) mediaNoResponse.incrementAndGet()
+                    else if (trialBytes.get() < 262144L) mediaShort.incrementAndGet()
+                }
                 release(client); release(remote); up.cancel(true)
             }
         } finally { release(remote) }
@@ -330,6 +362,7 @@ internal class LocalDpiSocks(
                             val payload = data.readBytes()
                             internet.send(DatagramPacket(payload, payload.size, target))
                             udpCount.incrementAndGet()
+                            if (port == 443) udp443Up.addAndGet(payload.size.toLong())
                             if (port == 53) dnsSent.incrementAndGet()
                         } catch (e: Exception) { udpErrors.incrementAndGet(); recordError("UDP send", e) }
                     }
@@ -352,6 +385,7 @@ internal class LocalDpiSocks(
                         val payload = bytes.toByteArray()
                         relay.send(DatagramPacket(payload, payload.size, target))
                         udpReplies.incrementAndGet()
+                        if (packet.port == 443) udp443Down.addAndGet(packet.length.toLong())
                         if (packet.port == 53) dnsReplies.incrementAndGet()
                     }
                 } catch (_: IOException) {}

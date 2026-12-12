@@ -26,6 +26,18 @@ class AdaptivePolicyTest {
         assertEquals(105, saved["media"])
         repeat(10) { assertEquals(105, p.choose("rr1.googlevideo.com")!!.mode) }
     }
+    @Test fun delayedStrongMediaEvidenceCanWinUntilAnotherModeIsConfirmed() {
+        val saved = mutableMapOf<String, Int>()
+        val p = AdaptivePolicy(persist = { g, m -> saved[g] = m })
+        val first = p.choose("rr1.googlevideo.com")!!
+        repeat(2) { p.choose("rr1.googlevideo.com") }
+        val next = p.choose("rr2.googlevideo.com")!!
+        assertEquals(105, next.mode)
+        p.success(first)
+        assertEquals(104, saved["media"])
+        p.success(next)
+        assertEquals(104, p.choose("rr3.googlevideo.com")!!.mode)
+    }
     @Test fun rotatesAfterTwoFailuresAndRestoresSavedMode() {
         val p = AdaptivePolicy(restore = { if (it == "discord") 103 else null })
         val t = p.choose("discord.com")!!

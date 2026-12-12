@@ -49,7 +49,14 @@ internal class AdaptivePolicy(
     }
     @Synchronized fun success(t: Trial) {
         val s = states[t.group] ?: return
-        if (s.generation != t.generation || s.modes[s.index] != t.mode) return
+        if (s.generation != t.generation || s.modes[s.index] != t.mode) {
+            // A media request can finish after the next exploratory batch starts.
+            // Accept strong positive evidence from an older batch only if no winner exists.
+            if (t.group != "media" || s.confirmed || t.mode !in s.modes) return
+            s.index = s.modes.indexOf(t.mode)
+            s.generation++
+            s.trials = 0
+        }
         s.failures = 0
         if (!s.confirmed) {
             s.confirmed = true
