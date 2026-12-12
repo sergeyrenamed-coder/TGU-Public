@@ -1,6 +1,8 @@
 package com.rnmd.tgu.dpi
 
 import android.net.VpnService
+import android.net.Network
+import java.util.concurrent.atomic.AtomicReference
 import java.io.*
 import java.net.*
 import java.security.SecureRandom
@@ -11,7 +13,8 @@ import java.util.concurrent.atomic.AtomicLong
 
 /** Authenticated loopback SOCKS5. Every outbound socket is protected from the local VPN. */
 internal class LocalDpiSocks(
-    private val vpn: VpnService, private val splitOffset: Int, private val suppressQuic: Boolean
+    private val vpn: VpnService, private val network: Network,
+    private val splitOffset: Int, private val suppressQuic: Boolean
 ) : Closeable {
     private val loop = InetAddress.getByName("127.0.0.1")
     private val server = ServerSocket(0, 64, loop)
@@ -26,6 +29,109 @@ internal class LocalDpiSocks(
     val splits = AtomicLong()
     val udpCount = AtomicLong()
     val errors = AtomicLong()
+    val tcpAttempts = AtomicLong()
+    val tcpFailures = AtomicLong()
+    val tcpUp = AtomicLong()
+    val tcpDown = AtomicLong()
+    val udpReplies = AtomicLong()
+    val dnsSent = AtomicLong()
+    val dnsReplies = AtomicLong()
+    val quicDropped = AtomicLong()
+    val protocolErrors = AtomicLong()
+    val udpErrors = AtomicLong()
+    val lastError = AtomicReference("—")
+    val probe = AtomicReference("Ожидание контрольной проверки")
+
+    private fun recordError(stage: String, e: Exception) {
+        if (closed) return
+        errors.incrementAndGet()
+        val kind = when (e) {
+            is SocketTimeoutException -> "timeout"
+            is UnknownHostException -> "DNS"
+            is NoRouteToHostException -> "no route"
+            is ConnectException -> "connect refused/unreachable"
+            is EOFException -> "EOF"
+            else -> e.javaClass.simpleName
+        }
+        lastError.set("$stage: $kind")
+    }
+
+    private fun copyCounted(input: InputStream, output: OutputStream, counter: AtomicLong) {
+        val buffer = ByteArray(16384)
+        while (true) {
+            val n = input.read(buffer)
+            if (n < 0) return
+            output.write(buffer, 0, n)
+            counter.addAndGet(n.toLong())
+        }
+    }
+
+    private fun protectedTcp(): Socket {
+        val socket = track(Socket())
+        try {
+            if (!vpn.protect(socket)) throw IOException("protect failed")
+            network.bindSocket(socket)
+            socket.tcpNoDelay = true
+            return socket
+        } catch (e: Exception) { release(socket); throw e }
+    }
+
+    fun runProbe() {
+        workers.execute {
+            fun check(split: Boolean): String {
+                val host = "example.com"
+                var raw: Socket? = null
+                try {
+                    raw = if (split) track(Socket()) else protectedTcp()
+                    raw.soTimeout = 8000
+                    if (split) {
+                        raw.connect(InetSocketAddress(loop, port), 3000)
+                        val input = DataInputStream(raw.getInputStream())
+                        val output = DataOutputStream(raw.getOutputStream())
+                        output.write(byteArrayOf(5, 1, 2)); output.flush()
+                        check(input.readUnsignedByte() == 5 && input.readUnsignedByte() == 2)
+                        val u = user.toByteArray(); val p = password.toByteArray()
+                        output.writeByte(1); output.writeByte(u.size); output.write(u)
+                        output.writeByte(p.size); output.write(p); output.flush()
+                        check(input.readUnsignedByte() == 1 && input.readUnsignedByte() == 0)
+                        val name = host.toByteArray(Charsets.US_ASCII)
+                        output.write(byteArrayOf(5, 1, 0, 3)); output.writeByte(name.size); output.write(name)
+                        output.writeShort(443); output.flush()
+                        check(input.readUnsignedByte() == 5)
+                        check(input.readUnsignedByte() == 0) { "SOCKS connect failed" }
+                        input.readUnsignedByte()
+                        when (input.readUnsignedByte()) {
+                            1 -> input.bytes(4)
+                            4 -> input.bytes(16)
+                            3 -> input.bytes(input.readUnsignedByte())
+                            else -> error("SOCKS reply")
+                        }
+                        input.readUnsignedShort()
+                    } else {
+                        val address = network.getAllByName(host).firstOrNull { it is Inet4Address }
+                            ?: network.getAllByName(host).first()
+                        raw.connect(InetSocketAddress(address, 443), 8000)
+                    }
+                    val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+                    val tls = factory.createSocket(raw, host, 443, true) as javax.net.ssl.SSLSocket
+                    tls.use {
+                        val params = it.sslParameters
+                        params.endpointIdentificationAlgorithm = "HTTPS"
+                        it.sslParameters = params
+                        it.startHandshake()
+                        it.outputStream.write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        it.outputStream.flush()
+                        val line = it.inputStream.bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
+                        return if (line.startsWith("HTTP/")) line.substringBefore(" ", "") + " " + line.split(" ").getOrElse(1) { "?" } else "нет HTTP"
+                    }
+                } catch (e: Exception) { return e.javaClass.simpleName }
+                finally { raw?.let { release(it) } }
+            }
+            val direct = check(false)
+            probe.set("example.com напрямую: $direct · через SOCKS: проверка…")
+            if (!closed) probe.set("example.com напрямую: $direct · через SOCKS: ${check(true)}")
+        }
+    }
 
     fun start() {
         workers.execute {
@@ -33,7 +139,11 @@ internal class LocalDpiSocks(
                 val client = try { server.accept() } catch (_: IOException) { break }
                 if (!slots.tryAcquire()) { client.close(); continue }
                 try { track(client); workers.execute {
-                    try { handle(client) } catch (_: Exception) { if (!closed) errors.incrementAndGet() }
+                    try { handle(client) } catch (e: Exception) {
+                        if (e !is EOFException && e !is SocketException) {
+                            protocolErrors.incrementAndGet(); recordError("SOCKS", e)
+                        }
+                    }
                     finally { release(client); slots.release() }
                 } } catch (_: Exception) { release(client); slots.release() }
             }
@@ -50,7 +160,9 @@ internal class LocalDpiSocks(
     private fun DataInputStream.address(): InetAddress = when (readUnsignedByte()) {
         1 -> InetAddress.getByAddress(bytes(4))
         4 -> InetAddress.getByAddress(bytes(16))
-        3 -> InetAddress.getByName(String(bytes(readUnsignedByte()), Charsets.US_ASCII))
+        3 -> network.getAllByName(String(bytes(readUnsignedByte()), Charsets.US_ASCII)).let { addresses ->
+            addresses.firstOrNull { it is Inet4Address } ?: addresses.first()
+        }
         else -> throw IOException("Unsupported SOCKS address")
     }
     private fun reply(out: DataOutputStream, code: Int, address: InetAddress = loop, port: Int = 0) {
@@ -86,13 +198,19 @@ internal class LocalDpiSocks(
     }
 
     private fun connect(client: Socket, input: DataInputStream, out: DataOutputStream, address: InetAddress, port: Int) {
-        val remote = track(Socket())
+        tcpAttempts.incrementAndGet()
+        val family = if (address is Inet4Address) "IPv4" else "IPv6"
+        val remote = try { protectedTcp() } catch (e: Exception) {
+            tcpFailures.incrementAndGet(); recordError("TCP bind $family", e)
+            reply(out, 1); return
+        }
         try {
-            if (!vpn.protect(remote)) throw IOException("Cannot protect TCP socket")
-            remote.tcpNoDelay = true
             client.tcpNoDelay = true
             remote.connect(InetSocketAddress(address, port), 8000)
-        } catch (e: Exception) { release(remote); reply(out, 5); throw e }
+        } catch (e: Exception) {
+            tcpFailures.incrementAndGet(); recordError("TCP $family:$port", e)
+            release(remote); reply(out, 5); return
+        }
         try {
             reply(out, 0)
             tcpCount.incrementAndGet()
@@ -100,11 +218,11 @@ internal class LocalDpiSocks(
                 try {
                     val target = remote.getOutputStream()
                     if (port == 443 && splitOffset > 0) TlsRecordSplit.sendFirst(input, target, splitOffset) { splits.incrementAndGet() }
-                    input.copyTo(target, 16384)
+                    copyCounted(input, target, tcpUp)
                     runCatching { remote.shutdownOutput() }
                 } catch (_: Exception) { release(remote) }
             }
-            try { remote.getInputStream().copyTo(out, 16384); out.flush() }
+            try { copyCounted(remote.getInputStream(), out, tcpDown); out.flush() }
             finally { release(client); release(remote); up.cancel(true) }
         } finally { release(remote) }
     }
@@ -114,6 +232,7 @@ internal class LocalDpiSocks(
         val internet = try { track(DatagramSocket(null as SocketAddress?)) } catch (e: Exception) { release(relay); throw e }
         try {
             if (!vpn.protect(internet)) throw IOException("Cannot protect UDP socket")
+            network.bindSocket(internet)
             internet.bind(InetSocketAddress(0))
             reply(out, 0, loop, relay.localPort)
             val client = java.util.concurrent.atomic.AtomicReference<InetSocketAddress?>()
@@ -133,14 +252,15 @@ internal class LocalDpiSocks(
                             if (data.readUnsignedShort() != 0 || data.readUnsignedByte() != 0) continue
                             val address = data.address()
                             val port = data.readUnsignedShort()
-                            if (suppressQuic && port == 443) continue
+                            if (suppressQuic && port == 443) { quicDropped.incrementAndGet(); continue }
                             val target = InetSocketAddress(address, port)
                             if (destinations.size >= 256 && target !in destinations) continue
                             destinations.add(target)
                             val payload = data.readBytes()
                             internet.send(DatagramPacket(payload, payload.size, target))
                             udpCount.incrementAndGet()
-                        } catch (_: Exception) { if (!closed) errors.incrementAndGet() }
+                            if (port == 53) dnsSent.incrementAndGet()
+                        } catch (e: Exception) { udpErrors.incrementAndGet(); recordError("UDP send", e) }
                     }
                 } catch (_: IOException) {}
             }
@@ -160,6 +280,8 @@ internal class LocalDpiSocks(
                         response.write(packet.data, packet.offset, packet.length)
                         val payload = bytes.toByteArray()
                         relay.send(DatagramPacket(payload, payload.size, target))
+                        udpReplies.incrementAndGet()
+                        if (packet.port == 53) dnsReplies.incrementAndGet()
                     }
                 } catch (_: IOException) {}
             }

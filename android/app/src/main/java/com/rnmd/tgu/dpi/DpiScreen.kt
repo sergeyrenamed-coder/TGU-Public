@@ -44,6 +44,7 @@ internal fun DpiScreen() {
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(status.label, color = foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        if (status.detail.isNotBlank()) Text(status.detail, color = muted, fontSize = 12.sp)
         Text("Только выбранные приложения. Без удалённого VPN-сервера.", color = muted, fontSize = 12.sp)
         HorizontalDivider(color = Color(0xFF292929))
         Text("Приложения", color = foreground, style = MaterialTheme.typography.titleMedium)

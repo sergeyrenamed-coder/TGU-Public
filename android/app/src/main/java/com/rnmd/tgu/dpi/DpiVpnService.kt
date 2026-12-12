@@ -7,6 +7,7 @@ import android.app.PendingIntent
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.VpnService
 import android.os.Build
 import android.os.Handler
@@ -35,7 +36,14 @@ class DpiVpnService : VpnService() {
                 finish("Ошибка TUN. DPI выключен.")
                 return
             }
-            DpiRuntime.set(DpiStatus("TCP ${socks.tcpCount.get()} · Split ${socks.splits.get()} · UDP ${socks.udpCount.get()} · Ошибки ${socks.errors.get()}", active = true))
+            DpiRuntime.set(DpiStatus(
+                "DPI включён", active = true,
+                detail = "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
+                    "TCP трафик: ↑${socks.tcpUp.get()} B ↓${socks.tcpDown.get()} B · Split: ${socks.splits.get()}\n" +
+                    "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
+                    "QUIC отброшено: ${socks.quicDropped.get()} · SOCKS ошибки: ${socks.protocolErrors.get()} · UDP ошибки: ${socks.udpErrors.get()}\n" +
+                    "Последняя ошибка: ${socks.lastError.get()}\n${socks.probe.get()}"
+            ))
             handler.postDelayed(this, 1000)
         }
     }
@@ -59,10 +67,22 @@ class DpiVpnService : VpnService() {
             val offset = intent.getIntExtra(SPLIT, 1)
             require(offset in listOf(0, 1, 2, 8))
             val connectivity = getSystemService(ConnectivityManager::class.java)
-            val dns = connectivity.getLinkProperties(connectivity.activeNetwork)?.dnsServers.orEmpty()
+            fun usable(n: android.net.Network): Boolean {
+                val caps = connectivity.getNetworkCapabilities(n) ?: return false
+                return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                    caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            }
+            val network = connectivity.activeNetwork?.takeIf(::usable)
+                ?: connectivity.allNetworks.filter(::usable).firstOrNull {
+                    connectivity.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) == true
+                }
+                ?: connectivity.allNetworks.firstOrNull(::usable)
+                ?: error("Нет физической сети Wi-Fi/мобильной связи")
+            val dns = connectivity.getLinkProperties(network)?.dnsServers.orEmpty()
             val builder = Builder().setSession("TGU DPI Lab").setMtu(1500)
                 .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0)
                 .addAddress("fd00:198:18::1", 64).addRoute("::", 0)
+                .setUnderlyingNetworks(arrayOf(network))
             if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
             dns.forEach { builder.addDnsServer(it) }
             var count = 0
@@ -70,7 +90,7 @@ class DpiVpnService : VpnService() {
                 try { builder.addAllowedApplication(app); count++ } catch (_: android.content.pm.PackageManager.NameNotFoundException) {}
             }
             require(count > 0) { "Выбранные приложения не установлены" }
-            val socks = LocalDpiSocks(this, offset, intent.getBooleanExtra(QUIC, true))
+            val socks = LocalDpiSocks(this, network, offset, intent.getBooleanExtra(QUIC, true))
             proxy = socks
             socks.start()
             val fd = builder.establish() ?: error("VPN не разрешён")
@@ -96,6 +116,7 @@ class DpiVpnService : VpnService() {
             check(nativeStarted) { "Не удалось запустить TUN" }
             DpiRuntime.set(DpiStatus("Включен · ожидание трафика", active = true))
             handler.postDelayed(tick, 1000)
+            socks.runProbe()
         } catch (e: Exception) { finish("Ошибка: ${e.message ?: e.javaClass.simpleName}") }
           catch (e: LinkageError) { finish("Не удалось загрузить TUN: ${e.javaClass.simpleName}") }
         return START_NOT_STICKY
