@@ -43,6 +43,7 @@ class LocalProxyService : Service() {
     private var serverJob: Job? = null
     private var autoMonitor: ProxyAutoMonitor? = null
     @Volatile private var stopping = false
+    @Volatile private var directOnly = false
 
     override fun onCreate() {
         super.onCreate()
@@ -95,8 +96,9 @@ class LocalProxyService : Service() {
             stopSelf()
             return
         }
+        directOnly = LocalProxySettingsStore(this).directOnly()
         val selectedUpstream = try {
-            UpstreamProxySettingsStore(this).selectedProfile()
+            if (directOnly) null else UpstreamProxySettingsStore(this).selectedProfile()
         } catch (e: Exception) {
             LocalProxyRuntime.publish(
                 LocalProxyStatus.ERROR,
@@ -120,13 +122,13 @@ class LocalProxyService : Service() {
             return
         }
 
-        CfProxyDomains.startBackgroundRefresh()
+        if (!directOnly) CfProxyDomains.startBackgroundRefresh()
         val engine = TgWsProxyServer(
             config = ProxyConfig(
                 host = LocalProxySettingsStore.LOCAL_HOST,
                 port = LocalProxySettingsStore.LOCAL_PORT,
                 secret = secret,
-                cfProxyEnabled = selectedUpstream == null,
+                cfProxyEnabled = !directOnly && selectedUpstream == null,
                 cfProxyPriority = true,
                 poolSize = 2,
                 upstreamProfile = selectedUpstream,
@@ -139,7 +141,7 @@ class LocalProxyService : Service() {
                     if (running) LocalProxyStatus.RUNNING else LocalProxyStatus.STOPPING,
                     if (running) {
                         val route = selectedUpstream?.let { "${it.type} upstream · ${it.host}:${it.port}" }
-                            ?: "automatic WebSocket / Cloudflare / TCP routing"
+                            ?: if (directOnly) "Direct experimental · Telegram WSS/TCP only" else "automatic WebSocket / Cloudflare / TCP routing"
                         "Listening on 127.0.0.1:1443 · $route"
                     } else "Stopping the local listener…"
                 )
@@ -147,9 +149,12 @@ class LocalProxyService : Service() {
         }
         server = engine
         autoMonitor?.stop()
-        autoMonitor = ProxyAutoMonitor(applicationContext) { profile ->
+        autoMonitor = if (directOnly) {
+            ProxyMonitorRuntime.publish(ProxyMonitorSnapshot(enabled = false, status = "Direct: upstream monitoring disabled"))
+            null
+        } else ProxyAutoMonitor(applicationContext) { profile ->
             val current = server
-            if (current != null) {
+            if (current != null && !directOnly) {
                 current.reconfigureUpstream(
                     current.configSnapshot.copy(
                         upstreamProfile = profile,
@@ -189,6 +194,7 @@ class LocalProxyService : Service() {
 
     private fun reconfigureUpstream() {
         val current = server ?: return
+        if (directOnly) return // Keep this session strictly direct; saved profiles remain intact.
         try {
             val selected = UpstreamProxySettingsStore(this).selectedProfile()
             if (selected != null && selected.type == ProxyType.MTPROTO &&

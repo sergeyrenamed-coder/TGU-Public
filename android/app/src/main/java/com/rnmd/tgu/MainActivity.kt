@@ -469,6 +469,8 @@ private fun HomeScreen(
     val monitor by ProxyMonitorRuntime.state.collectAsState()
     val autoSelection by ProxyAutoSelectionRuntime.state.collectAsState()
     var savedProfile by remember { mutableStateOf<ProxyProfile?>(null) }
+    val localSettings = remember(context) { LocalProxySettingsStore(context.applicationContext) }
+    var directOnly by remember { mutableStateOf(localSettings.directOnly()) }
 
     val running = engine.status == LocalProxyStatus.RUNNING
     val busy = engine.status == LocalProxyStatus.STARTING || engine.status == LocalProxyStatus.STOPPING
@@ -563,24 +565,32 @@ private fun HomeScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Text("ВЫБРАННЫЙ UPSTREAM", color = TguMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                        Text("Сменить →", modifier = Modifier.clickable(onClick = onCatalog),
+                        Text(if (directOnly) "DIRECT · EXPERIMENTAL" else "ВЫБРАННЫЙ UPSTREAM", color = TguMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
+                        if (!directOnly) Text("Сменить →", modifier = Modifier.clickable(onClick = onCatalog),
                             color = TguText, fontSize = 11.sp)
                     }
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                        Text("Только прямое подключение", color = TguText, fontSize = 12.sp)
+                        Switch(checked = directOnly, enabled = !running && !busy, onCheckedChange = {
+                            runCatching { localSettings.setDirectOnly(it) }.onSuccess { _ -> directOnly = it }
+                                .onFailure { Toast.makeText(context, "Не удалось сохранить режим", Toast.LENGTH_SHORT).show() }
+                        })
+                    }
                     Text(
-                        activeEndpoint ?: activeName ?: "Upstream не выбран",
+                        if (directOnly) "Telegram WSS / TCP · без upstream" else activeEndpoint ?: activeName ?: "Upstream не выбран",
                         color = TguText,
                         fontSize = 13.sp,
                         fontFamily = FontFamily.Monospace,
                     )
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text(
-                            if (activeType != null) "$activeType · на этом телефоне"
+                            if (directOnly) "Режим без внешнего прокси"
+                            else if (activeType != null) "$activeType · на этом телефоне"
                             else "Ожидает автоматического выбора",
                             color = TguMuted,
                             fontSize = 11.sp,
                         )
-                        Text(monitor.latencyMs?.let { "$it мс" } ?: "— мс",
+                        Text(if (directOnly) "— мс" else monitor.latencyMs?.let { "$it мс" } ?: "— мс",
                             color = TguText, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
@@ -597,15 +607,15 @@ private fun HomeScreen(
                             fontSize = 11.sp,
                         )
                     }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                    if (!directOnly) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Смен upstream за сессию", color = TguMuted, fontSize = 11.sp)
                         Text(monitor.switchCount.toString(), color = TguText,
                             fontSize = 11.sp, fontFamily = FontFamily.Monospace)
                     }
-                    if (autoSelection.isRunning) {
+                    if (!directOnly && autoSelection.isRunning) {
                         Text(autoSelection.phase + " · " + autoSelection.completed + "/" + autoSelection.total,
                             color = TguMuted, fontSize = 9.sp, lineHeight = 14.sp)
-                    } else if (monitor.status.isNotBlank()) {
+                    } else if (!directOnly && monitor.status.isNotBlank()) {
                         Text(monitor.status, color = TguMuted, fontSize = 9.sp, lineHeight = 14.sp)
                     }
                 }

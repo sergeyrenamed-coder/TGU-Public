@@ -149,6 +149,7 @@ type DesktopSettings = {
   failed_profile_cooldown_seconds: number;
   switch_cooldown_seconds: number;
   auto_optimize_connection: boolean;
+  direct_only: boolean;
   cloudflare_websocket_enabled: boolean;
   direct_websocket_first: boolean;
   websocket_ping_interval_seconds: number;
@@ -228,6 +229,7 @@ function App() {
     failed_profile_cooldown_seconds: 600,
     switch_cooldown_seconds: 90,
     auto_optimize_connection: true,
+    direct_only: false,
     cloudflare_websocket_enabled: true,
     direct_websocket_first: true,
     websocket_ping_interval_seconds: 180,
@@ -393,6 +395,7 @@ function App() {
   }
 
   async function connectThroughTgu(proxy: ProxySummary) {
+    if ((await invoke<DesktopSettings>("settings_load")).direct_only) { setNotice({ kind: "info", text: "Отключи Direct в настройках перед выбором upstream." }); return; }
     setConnecting(proxy.id);
     setEngineBusy(true);
     try {
@@ -421,6 +424,7 @@ function App() {
   }
 
   async function startAutoRoute() {
+    if ((await invoke<DesktopSettings>("settings_load")).direct_only) { await startEngine(); return; }
     setEngineBusy(true);
     setAutoResult(null);
     setNotice({ kind: "info", text: "Подбираю прокси по реальному ответу Telegram DC из текущей сети…" });
@@ -617,6 +621,9 @@ function App() {
     if (!desktopSettings) return;
     setSettingsSaving(true);
     try {
+      const persisted = await invoke<DesktopSettings>("settings_load");
+      const current = await invoke<EngineStatus>("engine_status");
+      if (current.engine_ready && persisted.direct_only !== desktopSettings.direct_only) throw new Error("Останови TGU перед сменой режима Direct.");
       const updated = await invoke<DesktopSettings>("settings_save", { settings: desktopSettings });
       setDesktopSettings(updated);
       setNotice({ kind: "success", text: "Параметры мониторинга и маршрутов сохранены." });
@@ -669,6 +676,7 @@ function App() {
 
     const bootstrap = async () => {
       await Promise.all([refreshStatus(), loadProfiles(), loadHistory(), loadSettings()]);
+      if ((await invoke<DesktopSettings>("settings_load")).direct_only) return;
       const loadedCatalog = await loadCatalog(false);
       if (disposed || !loadedCatalog || startupAutoSelectionStarted.current) return;
 
@@ -1057,6 +1065,7 @@ function App() {
             </section>
             <section className="panel settings-panel">
               <div className="panel-heading"><div><h3>Транспорты</h3><p>Настройки прямого Telegram WebSocket и резервного Cloudflare маршрута</p></div></div>
+              <label className="settings-toggle"><span><b>Direct · экспериментальный режим</b><small>Без внешнего MTProto/SOCKS5 и Cloudflare. Останови TGU перед сменой режима, сохрани настройки.</small></span><input type="checkbox" disabled={engineBusy || status?.engine_ready} checked={desktopSettings.direct_only} onChange={event => setDesktopSettings({ ...desktopSettings, direct_only: event.target.checked })}/></label>
               <label className="settings-toggle"><span><b>Прямой Telegram WebSocket первым</b><small>Сначала проверять поддерживаемые redirect DC маршруты</small></span><input type="checkbox" checked={desktopSettings.direct_websocket_first} onChange={event => setDesktopSettings({ ...desktopSettings, direct_websocket_first: event.target.checked })}/></label>
               <label className="settings-toggle"><span><b>Cloudflare WebSocket fallback</b><small>Переходить к резервному доменному пулу, если прямой маршрут недоступен</small></span><input type="checkbox" checked={desktopSettings.cloudflare_websocket_enabled} onChange={event => setDesktopSettings({ ...desktopSettings, cloudflare_websocket_enabled: event.target.checked })}/></label>
               <label className="settings-toggle"><span><b>Автооптимизация соединения</b><small>Разрешить обновление автоматически управляемого профиля при значимом улучшении</small></span><input type="checkbox" checked={desktopSettings.auto_optimize_connection} onChange={event => setDesktopSettings({ ...desktopSettings, auto_optimize_connection: event.target.checked })}/></label>

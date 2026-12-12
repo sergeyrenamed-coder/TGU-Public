@@ -15,6 +15,12 @@ import javax.crypto.spec.GCMParameterSpec
                                                                                       
 class LocalProxySettingsStore(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    fun directOnly(): Boolean = prefs.getBoolean("direct_only_experimental", false)
+
+    fun setDirectOnly(enabled: Boolean) {
+        check(prefs.edit().putBoolean("direct_only_experimental", enabled).commit())
+    }
+
     fun shouldRestoreAfterUpdate(): Boolean =
         prefs.getBoolean(RESTORE_AFTER_UPDATE_KEY, false)
 

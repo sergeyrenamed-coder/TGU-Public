@@ -13,6 +13,8 @@ pub struct DesktopSettings {
     pub failed_profile_cooldown_seconds: u64,
     pub switch_cooldown_seconds: u64,
     pub auto_optimize_connection: bool,
+    #[serde(default)]
+    pub direct_only: bool,
     pub cloudflare_websocket_enabled: bool,
     pub direct_websocket_first: bool,
     pub websocket_ping_interval_seconds: u64,
@@ -34,6 +36,7 @@ impl Default for DesktopSettings {
             failed_profile_cooldown_seconds: 600,
             switch_cooldown_seconds: 90,
             auto_optimize_connection: true,
+            direct_only: false,
             cloudflare_websocket_enabled: true,
             direct_websocket_first: true,
             websocket_ping_interval_seconds: 180,

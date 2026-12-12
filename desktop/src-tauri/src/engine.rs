@@ -272,10 +272,14 @@ impl EngineState {
             return Ok(self.metrics.status(selected, runtime.local_secret.is_some()));
         }
 
+        let direct_only = crate::settings::load(&app)?.direct_only;
+        if direct_only {
+            *runtime.selected_upstream.write().map_err(|_| "Upstream selection lock is poisoned.".to_string())? = None;
+        }
         let has_selected = runtime.selected_upstream.read()
             .map(|value| value.is_some())
             .unwrap_or(false);
-        if !has_selected {
+        if !direct_only && !has_selected {
             if let Some(saved) = crate::profiles::selected_profile(&app)? {
                 *runtime.selected_upstream.write()
                     .map_err(|_| "Upstream selection lock is poisoned.".to_string())? =
@@ -308,7 +312,7 @@ impl EngineState {
 
         let metrics = self.metrics.clone();
         let task = tokio::spawn(async move {
-            run_listener(listener, secret_bytes, upstream, metrics.clone(), app).await;
+            run_listener(listener, secret_bytes, upstream, metrics.clone(), app, direct_only).await;
             metrics.running.store(false, Ordering::Release);
         });
         runtime.listener_task = Some(task);
@@ -694,20 +698,21 @@ async fn run_listener(
     selected_upstream: Arc<RwLock<Option<EngineUpstream>>>,
     metrics: Arc<EngineMetrics>,
     app: AppHandle,
+    direct_only: bool,
 ) {
-    let domains = Arc::new(RwLock::new(default_cf_domains()));
+    let domains = Arc::new(RwLock::new(if direct_only { Vec::new() } else { default_cf_domains() }));
     let refresh_domains = domains.clone();
     let refresh_metrics = metrics.clone();
-    let _refresh_task = AbortOnDrop(tokio::spawn(async move {
+    let _refresh_task = if direct_only { None } else { Some(AbortOnDrop(tokio::spawn(async move {
         refresh_cf_domains(refresh_domains, refresh_metrics).await;
-    }));
+    }))) };
 
     let failover_upstream = selected_upstream.clone();
     let failover_metrics = metrics.clone();
     let failover_app = app.clone();
-    let _failover_task = AbortOnDrop(tokio::spawn(async move {
+    let _failover_task = if direct_only { None } else { Some(AbortOnDrop(tokio::spawn(async move {
         monitor_selected_upstream(failover_app, failover_upstream, failover_metrics).await;
-    }));
+    }))) };
 
     let mut clients = JoinSet::new();
     loop {
@@ -719,7 +724,9 @@ async fn run_listener(
                         let upstream = selected_upstream.clone();
                         let client_metrics = metrics.clone();
                         let client_domains = domains.clone();
-                        let client_settings = crate::settings::load(&app).unwrap_or_default();
+                        let mut client_settings = crate::settings::load(&app).unwrap_or_default();
+                        client_settings.direct_only = direct_only;
+                        if direct_only { client_settings.cloudflare_websocket_enabled = false; }
                         clients.spawn(async move {
                             handle_client(
                                 socket,
@@ -770,9 +777,9 @@ async fn handle_client(
         let dc_index = client_crypto.dc_index;
         let dc = dc_index.unsigned_abs() as i32;
         let media = dc_index < 0;
-        let selected_upstream = selected_upstream.read()
+        let selected_upstream = if settings.direct_only { None } else { selected_upstream.read()
             .ok()
-            .and_then(|current| current.clone());
+            .and_then(|current| current.clone()) };
         let upstream_secret = match selected_upstream.as_ref() {
             Some(profile) if profile.is_mtproto() => Some(mtproto_secret(&profile.secret)?.0),
             _ => None,
@@ -1177,7 +1184,7 @@ async fn connect_upstream(
         }
     }
 
-    if settings.cloudflare_websocket_enabled {
+    if !settings.direct_only && settings.cloudflare_websocket_enabled {
         if let Some((socket, route)) = try_cloudflare().await {
             return Ok((ConnectedUpstream::WebSocket(socket), route));
         }
