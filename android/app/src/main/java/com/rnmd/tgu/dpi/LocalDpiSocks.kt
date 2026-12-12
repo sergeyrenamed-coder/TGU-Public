@@ -38,6 +38,15 @@ internal class LocalDpiSocks(
     val mediaStalls = AtomicLong()
     val mediaStrong = AtomicLong()
     val mediaShort = AtomicLong()
+    val mediaHandshakeTimeouts = AtomicLong()
+    val mediaHelloBytes = AtomicLong()
+    val probeHelloBytes = AtomicLong()
+    val mediaServerHandshake = AtomicLong()
+    val mediaServerAlert = AtomicLong()
+    val mediaServerOther = AtomicLong()
+    val diagnosticAttempts = AtomicLong()
+    val diagnosticConnected = AtomicLong()
+    val diagnosticFailures = AtomicLong()
     val tlsUnknown = AtomicLong()
     val udp443Up = AtomicLong()
     val udp443Down = AtomicLong()
@@ -288,10 +297,14 @@ internal class LocalDpiSocks(
     }
 
     private fun connect(client: Socket, input: DataInputStream, out: DataOutputStream, address: InetAddress, port: Int, diagnosticMode: Int?) {
-        tcpAttempts.incrementAndGet()
+        val diagnostic = diagnosticMode != null
+        val attempts = if (diagnostic) diagnosticAttempts else tcpAttempts
+        val failures = if (diagnostic) diagnosticFailures else tcpFailures
+        attempts.incrementAndGet()
         val family = if (address is Inet4Address) "IPv4" else "IPv6"
         val remote = try { protectedTcp() } catch (e: Exception) {
-            tcpFailures.incrementAndGet(); recordError("TCP bind $family", e)
+            failures.incrementAndGet()
+            if (!diagnostic) recordError("TCP bind $family", e)
             reply(out, 1); return
         }
         try {
@@ -301,12 +314,13 @@ internal class LocalDpiSocks(
             }
             remote.connect(InetSocketAddress(address, port), 8000)
         } catch (e: Exception) {
-            tcpFailures.incrementAndGet(); recordError("TCP $family:$port", e)
+            failures.incrementAndGet()
+            if (!diagnostic) recordError("TCP $family:$port", e)
             release(remote); reply(out, 5); return
         }
         try {
             reply(out, 0)
-            tcpCount.incrementAndGet()
+            if (diagnostic) diagnosticConnected.incrementAndGet() else tcpCount.incrementAndGet()
             val isMedia = java.util.concurrent.atomic.AtomicBoolean(false)
             val responded = java.util.concurrent.atomic.AtomicBoolean(false)
             val trial = AtomicReference<AdaptivePolicy.Trial?>(null)
@@ -317,9 +331,12 @@ internal class LocalDpiSocks(
             val outcomeReported = java.util.concurrent.atomic.AtomicBoolean(false)
             val clientEnded = java.util.concurrent.atomic.AtomicBoolean(false)
             val rewarded = java.util.concurrent.atomic.AtomicBoolean(false)
+            val mediaCounted = java.util.concurrent.atomic.AtomicBoolean(false)
+            val countedUp = if (diagnostic) AtomicLong() else tcpUp
+            val firstServerType = AtomicLong(-1)
             val effectiveMode = diagnosticMode ?: splitOffset
             val learning = if (diagnosticMode == null) adaptive else null
-            if (learning != null && port == 443) remote.soTimeout = 1000
+            if (!diagnostic && port == 443 && effectiveMode > 0) remote.soTimeout = 1000
             val up = workers.submit {
                 try {
                     val target = remote.getOutputStream()
@@ -333,13 +350,17 @@ internal class LocalDpiSocks(
                                     startMediaProbe(host, address)
                                 }
                             }
+                        }, onRecord = { host, size ->
+                            if (TlsRecordSplit.isMediaHost(host)) {
+                                if (diagnostic) probeHelloBytes.set(size.toLong()) else mediaHelloBytes.set(size.toLong())
+                            }
                         }, selectMode = if (learning != null) { host ->
                             val chosen = learning.choose(host)
                             trial.set(chosen)
                             chosen?.mode ?: 0
                         } else null) { if (diagnosticMode == null) splits.incrementAndGet() }
-                    if (trial.get() != null) helloSentAt.set(System.nanoTime())
-                    copyCounted(input, target, tcpUp) { lastUpAt.set(System.nanoTime()) }
+                    if (trial.get() != null || isMedia.get()) helloSentAt.set(System.nanoTime())
+                    copyCounted(input, target, countedUp) { lastUpAt.set(System.nanoTime()) }
                     clientEnded.set(true)
                     runCatching { remote.shutdownOutput() }
                 } catch (_: Exception) { clientEnded.set(true); release(remote) }
@@ -354,7 +375,8 @@ internal class LocalDpiSocks(
                         val t = trial.get()
                         val total = trialBytes.get()
                         if (sent > 0 && total == 0L && now - sent >= 12_000_000_000L) {
-                            adaptiveTimeouts.incrementAndGet()
+                            if (t != null) adaptiveTimeouts.incrementAndGet()
+                            if (isMedia.get()) mediaHandshakeTimeouts.incrementAndGet()
                             if (t != null && outcomeReported.compareAndSet(false, true)) adaptive?.failure(t)
                             break
                         }
@@ -374,16 +396,23 @@ internal class LocalDpiSocks(
                     }
                     if (n < 0) break
                     out.write(buffer, 0, n)
-                    tcpDown.addAndGet(n.toLong())
+                    if (!diagnostic) tcpDown.addAndGet(n.toLong())
                     if (isMedia.get()) {
+                        if (n > 0 && firstServerType.compareAndSet(-1, (buffer[0].toInt() and 255).toLong())) {
+                            when (firstServerType.get()) {
+                                22L -> mediaServerHandshake.incrementAndGet()
+                                21L -> mediaServerAlert.incrementAndGet()
+                                else -> mediaServerOther.incrementAndGet()
+                            }
+                        }
                         if (responded.compareAndSet(false, true)) mediaResponded.incrementAndGet()
                         mediaDown.addAndGet(n.toLong())
                     }
                     lastDownAt.set(System.nanoTime())
                     val total = trialBytes.addAndGet(n.toLong())
                     val t = trial.get()
+                    if (isMedia.get() && total >= 262144L && mediaCounted.compareAndSet(false, true)) mediaStrong.incrementAndGet()
                     if (t != null && total >= t.threshold && rewarded.compareAndSet(false, true)) {
-                        if (t.group == "media") mediaStrong.incrementAndGet()
                         if (outcomeReported.compareAndSet(false, true)) adaptive?.success(t)
                     }
                 }

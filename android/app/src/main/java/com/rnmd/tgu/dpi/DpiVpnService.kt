@@ -30,9 +30,17 @@ class DpiVpnService : VpnService() {
     private var proxy: LocalDpiSocks? = null
     private var nativeStarted = false
     private var ipv6Enabled = true
+    private var boundNetwork: android.net.Network? = null
     private val tick = object : Runnable {
         override fun run() {
             val socks = proxy ?: return
+            val connectivity = getSystemService(ConnectivityManager::class.java)
+            val caps = boundNetwork?.let { connectivity.getNetworkCapabilities(it) }
+            if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
+                !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)) {
+                finish("Физическая сеть потеряна. Включи DPI повторно.")
+                return
+            }
             if (!runCatching { TProxyService.TProxyIsRunning() }.getOrDefault(false)) {
                 finish("Ошибка TUN. DPI выключен.")
                 return
@@ -46,6 +54,9 @@ class DpiVpnService : VpnService() {
                     "MSS 512: принято ОС ${socks.mssApplied.get()} · отказ ${socks.mssRejected.get()}\n" +
                     "GoogleVideo TLS: ${socks.mediaSessions.get()} · ответ: ${socks.mediaResponded.get()} · закрыто без ответа: ${socks.mediaNoResponse.get()} · ↓${socks.mediaDown.get()} B\n" +
                     "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
+                    "CDN ClientHello: app ${socks.mediaHelloBytes.get()} B / probe ${socks.probeHelloBytes.get()} B (последние записи)\n" +
+                    "CDN первый байт: handshake ${socks.mediaServerHandshake.get()} · alert ${socks.mediaServerAlert.get()} · прочее ${socks.mediaServerOther.get()} · timeout ${socks.mediaHandshakeTimeouts.get()}\n" +
+                    "Диагностический TCP: ${socks.diagnosticConnected.get()}/${socks.diagnosticAttempts.get()} · ошибок ${socks.diagnosticFailures.get()}\n" +
                     "Media ≥256 KiB: ${socks.mediaStrong.get()} · короткие: ${socks.mediaShort.get()} · зависания: ${socks.mediaStalls.get()} · TLS без SNI: ${socks.tlsUnknown.get()}\n" +
                     "UDP/443: ↑${socks.udp443Up.get()} B ↓${socks.udp443Down.get()} B\n" +
                     "QUIC отброшено: ${socks.quicDropped.get()} · SOCKS ошибки: ${socks.protocolErrors.get()} · UDP ошибки: ${socks.udpErrors.get()}\n" +
@@ -86,6 +97,7 @@ class DpiVpnService : VpnService() {
                 }
                 ?: connectivity.allNetworks.firstOrNull(::usable)
                 ?: error("Нет физической сети Wi-Fi/мобильной связи")
+            boundNetwork = network
             val link = connectivity.getLinkProperties(network)
             val dns = link?.dnsServers.orEmpty()
             val hasIpv6Default = link?.routes?.any {
@@ -100,7 +112,9 @@ class DpiVpnService : VpnService() {
                 .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0)
                 .setUnderlyingNetworks(arrayOf(network))
             if (ipv6Enabled) builder.addAddress("fd00:198:18::1", 64).addRoute("::", 0)
-            if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
+            if (Build.VERSION.SDK_INT >= 29) builder.setMetered(
+                connectivity.getNetworkCapabilities(network)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true
+            )
             dns.filter { ipv6Enabled || it is java.net.Inet4Address }.forEach { builder.addDnsServer(it) }
             var count = 0
             for (app in apps.distinct()) {
@@ -166,6 +180,7 @@ class DpiVpnService : VpnService() {
 
     private fun cleanup() {
         handler.removeCallbacks(tick)
+        boundNetwork = null
         if (nativeStarted) runCatching { TProxyService.TProxyStopService() }
         nativeStarted = false
         runCatching { tun?.close() }; tun = null
