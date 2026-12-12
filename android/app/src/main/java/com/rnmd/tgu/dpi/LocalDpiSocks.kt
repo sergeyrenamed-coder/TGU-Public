@@ -78,7 +78,7 @@ internal class LocalDpiSocks(
 
     fun runProbe() {
         workers.execute {
-            fun check(split: Boolean): String {
+            fun probeHttp(split: Boolean): String {
                 val host = "example.com"
                 var raw: Socket? = null
                 try {
@@ -127,9 +127,9 @@ internal class LocalDpiSocks(
                 } catch (e: Exception) { return e.javaClass.simpleName }
                 finally { raw?.let { release(it) } }
             }
-            val direct = check(false)
+            val direct = probeHttp(false)
             probe.set("example.com напрямую: $direct · через SOCKS: проверка…")
-            if (!closed) probe.set("example.com напрямую: $direct · через SOCKS: ${check(true)}")
+            if (!closed) probe.set("example.com напрямую: $direct · через SOCKS: ${probeHttp(true)}")
         }
     }
 
