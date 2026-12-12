@@ -2,7 +2,7 @@ name: TGU Android CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feature/direct-engine]
     paths:
       - "android/**"
       - ".github/workflows/build-android.yml"
