@@ -1556,17 +1556,35 @@ async fn bridge_websocket(
     };
 
     let ping_sink = ws_sink.clone();
-    let mut heartbeat = tokio::time::interval(Duration::from_secs(ping_interval_seconds.clamp(30, 600)));
-    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let heartbeat = websocket_heartbeat(
+        Duration::from_secs(ping_interval_seconds.clamp(30, 600)),
+        move || {
+            let sink = ping_sink.clone();
+            async move {
+                sink.lock().await.send(Message::Ping(Vec::new().into())).await
+                    .map_err(|error| format!("Telegram WebSocket heartbeat failed: {error}"))
+            }
+        },
+    );
 
+    // A successful keepalive must never terminate either relay direction.
     tokio::select! {
         result = outbound => result,
         result = inbound => result,
-        _ = heartbeat.tick() => {
-            ping_sink.lock().await.send(Message::Ping(Vec::new().into())).await
-                .map_err(|error| format!("Telegram WebSocket heartbeat failed: {error}"))?;
-            Ok(())
-        }
+        result = heartbeat => result,
+    }
+}
+
+async fn websocket_heartbeat<F, Fut>(period: Duration, mut ping: F) -> Result<(), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let mut timer = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        timer.tick().await;
+        ping().await?;
     }
 }
 
@@ -1741,6 +1759,77 @@ mod tests {
         let mut relay_decryptor = relay.decryptor;
         relay_decryptor.apply_keystream(&mut actual);
         assert_eq!(actual, expected);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_does_not_send_immediately_or_close_a_healthy_bridge() {
+        let calls = std::cell::Cell::new(0);
+        let heartbeat = websocket_heartbeat(Duration::from_secs(30), || {
+            calls.set(calls.get() + 1);
+            std::future::ready(Ok(()))
+        });
+        assert!(timeout(Duration::from_millis(100), heartbeat).await.is_err());
+        assert_eq!(calls.get(), 0, "no immediate keepalive before traffic");
+    }
+
+    #[tokio::test]
+    async fn heartbeat_keeps_running_after_success_and_propagates_send_failure() {
+        let calls = std::cell::Cell::new(0);
+        let heartbeat = websocket_heartbeat(Duration::from_millis(10), || {
+            let n = calls.get() + 1;
+            calls.set(n);
+            std::future::ready(if n == 3 { Err("test ping failure".into()) } else { Ok(()) })
+        });
+        let result = timeout(Duration::from_secs(2), heartbeat).await.expect("heartbeat must run");
+        assert_eq!(calls.get(), 3);
+        assert_eq!(result.unwrap_err(), "test ping failure");
+    }
+
+    #[tokio::test]
+    async fn websocket_bridge_relays_data_after_handshake_without_early_exit() {
+        // A local mock WebSocket peer, not an external relay.
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_address = ws_listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (socket, _) = ws_listener.accept().await.unwrap();
+            tokio_tungstenite::accept_async(socket).await.unwrap()
+        });
+        let socket = TcpStream::connect(ws_address).await.unwrap();
+        let (websocket, _) = client_async_tls_with_config(
+            format!("ws://{ws_address}/apiws"), socket, None, None,
+        ).await.unwrap();
+        let mut peer = server.await.unwrap();
+
+        let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let local_address = local_listener.local_addr().unwrap();
+        let mut telegram = TcpStream::connect(local_address).await.unwrap();
+        let (local, _) = local_listener.accept().await.unwrap();
+        let secret = [0x42u8; 16];
+        let init = synthetic_client_handshake(&secret, 2, TAG_INTERMEDIATE);
+        let client_crypto = parse_client_handshake(&init, &secret).unwrap();
+        let mut expected_crypto = parse_client_handshake(&init, &secret).unwrap();
+        let relay = generate_relay_crypto(TAG_INTERMEDIATE, 2, None);
+        let reversed: Vec<u8> = relay.init_packet[8..56].iter().rev().copied().collect();
+        let mut peer_cipher = make_cipher(reversed[0..32].try_into().unwrap(), reversed[32..48].try_into().unwrap());
+        let metrics = Arc::new(EngineMetrics::default());
+        let bridge = tokio::spawn(bridge_websocket(local, websocket, client_crypto, relay, 30, metrics.clone()));
+
+        // Give the bridge time to start. Previously the immediate heartbeat
+        // closed it before the Telegram peer had an opportunity to respond.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!bridge.is_finished(), "WebSocket bridge exited before receiving data");
+        let payload = b"mock Telegram response";
+        let mut encrypted = payload.to_vec();
+        peer_cipher.apply_keystream(&mut encrypted);
+        peer.send(Message::Binary(encrypted.into())).await.unwrap();
+        let mut received = vec![0u8; payload.len()];
+        timeout(Duration::from_secs(2), telegram.read_exact(&mut received)).await.unwrap().unwrap();
+        let mut expected = payload.to_vec();
+        expected_crypto.encryptor.apply_keystream(&mut expected);
+        assert_eq!(received, expected);
+        assert!(metrics.telegram_connected.load(Ordering::Acquire));
+        bridge.abort();
+        let _ = bridge.await;
     }
 
     #[test]
