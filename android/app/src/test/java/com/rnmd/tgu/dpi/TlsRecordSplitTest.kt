@@ -29,6 +29,13 @@ class TlsRecordSplitTest {
         assertArrayEquals(record, parts.fold(ByteArray(0)) { x, y -> x + y })
         assertFalse(TlsRecordSplit.isMediaHost("notgooglevideo.com"))
     }
+    @Test fun mssModeKeepsMediaTlsRecordPlan() {
+        val record = hello("rr1---sn-test.googlevideo.com")
+        val expected = TlsRecordSplit.plan(record, 106)
+        val actual = TlsRecordSplit.plan(record, 107)
+        assertEquals(expected.size, actual.size)
+        expected.zip(actual).forEach { (x, y) -> assertArrayEquals(x, y) }
+    }
     @Test fun mediaTlsPreservesHandshakePayload() {
         val record = hello("rr1---sn-test.googlevideo.com")
         val bytes = TlsRecordSplit.plan(record, 106).fold(ByteArray(0)) { x, y -> x + y }

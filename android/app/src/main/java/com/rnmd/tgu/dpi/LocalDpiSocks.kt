@@ -27,6 +27,8 @@ internal class LocalDpiSocks(
     val user = "tgu"
     val password = ByteArray(24).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
     val tcpCount = AtomicLong()
+    val mssApplied = AtomicLong()
+    val mssRejected = AtomicLong()
     val splits = AtomicLong()
     val mediaSessions = AtomicLong()
     val mediaResponded = AtomicLong()
@@ -80,6 +82,22 @@ internal class LocalDpiSocks(
             output.write(buffer, 0, n)
             counter.addAndGet(n.toLong())
             onBytes(n)
+        }
+    }
+
+    // Linux UAPI TCP_MAXSEG is 2. Use the Android public socket API and a
+    // duplicated fd (API 29+), without root, raw packets or reflection.
+    private fun configureExperimentalMss(socket: Socket): Boolean {
+        return try {
+            android.os.ParcelFileDescriptor.fromSocket(socket).use { fd ->
+                android.system.Os.setsockoptInt(fd.fileDescriptor, android.system.OsConstants.IPPROTO_TCP, 2, 512)
+            }
+            mssApplied.incrementAndGet()
+            true
+        } catch (e: Exception) {
+            mssRejected.incrementAndGet()
+            lastError.set("TCP_MAXSEG: ${e.javaClass.simpleName}")
+            false
         }
     }
 
@@ -183,7 +201,7 @@ internal class LocalDpiSocks(
         if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
         workers.execute {
             val results = linkedMapOf<String, String>()
-            val modes = listOf("Media TLS" to 106, "Direct" to null, "Combined" to 104,
+            val modes = listOf("Media TLS + MSS 512" to 107, "Media TLS" to 106, "Direct" to null, "Combined" to 104,
                 "Media TCP" to 105, "TCP SNI" to 102, "TLS SNI" to 103, "TCP 1" to 101)
             var hintApplied = false
             for ((label, mode) in modes) {
@@ -191,7 +209,7 @@ internal class LocalDpiSocks(
                 mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: проверка…")
                 val first = probeHttp(host, address, mode, true)
                 results[label] = first
-                if (!closed && !hintApplied && adaptive != null && mode != null && first.startsWith("TLS OK")) {
+                if (!closed && !hintApplied && adaptive != null && mode != null && mode != 107 && first.startsWith("TLS OK")) {
                     mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: повторная проверка…")
                     val second = probeHttp(host, address, mode, true)
                     results[label] = "$first / $second"
@@ -278,6 +296,9 @@ internal class LocalDpiSocks(
         }
         try {
             client.tcpNoDelay = true
+            if (port == 443 && (diagnosticMode ?: splitOffset) == 107) {
+                if (!configureExperimentalMss(remote)) throw IOException("Experimental TCP_MAXSEG unavailable")
+            }
             remote.connect(InetSocketAddress(address, port), 8000)
         } catch (e: Exception) {
             tcpFailures.incrementAndGet(); recordError("TCP $family:$port", e)
