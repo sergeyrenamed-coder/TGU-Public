@@ -60,7 +60,8 @@ internal fun DpiScreen() {
         }
         HorizontalDivider(color = Color(0xFF292929))
         Text("TLS-стратегия", color = foreground, style = MaterialTheme.typography.titleMedium)
-        for ((value, label) in listOf(0 to "Контроль (без разделения)", 1 to "Split 1", 2 to "Split 2", 8 to "Split 8")) {
+        for ((value, label) in listOf(0 to "Контроль", 1 to "TLS Record 1", 2 to "TLS Record 2", 8 to "TLS Record 8",
+            101 to "TCP Split 1", 102 to "TCP Split SNI", 103 to "TLS Record SNI", 104 to "Combined SNI")) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = split == value, enabled = !status.active && !status.busy, onClick = {
                     split = value; prefs.edit().putInt("split", value).apply()

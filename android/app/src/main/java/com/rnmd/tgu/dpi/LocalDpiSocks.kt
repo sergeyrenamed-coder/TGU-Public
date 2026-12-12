@@ -82,9 +82,9 @@ internal class LocalDpiSocks(
 
     fun runProbe() {
         workers.execute {
-            fun probeHttp(split: Boolean): String {
-                val host = "example.com"
+            fun probeHttp(host: String, split: Boolean): String {
                 var raw: Socket? = null
+                var stage = "DNS/TCP"
                 try {
                     raw = if (split) track(Socket()) else protectedTcp()
                     raw.soTimeout = 8000
@@ -116,6 +116,7 @@ internal class LocalDpiSocks(
                             ?: network.getAllByName(host).first()
                         raw.connect(InetSocketAddress(address, 443), 8000)
                     }
+                    stage = "TLS"
                     val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
                     val tls = factory.createSocket(raw, host, 443, true) as javax.net.ssl.SSLSocket
                     tls.use {
@@ -123,17 +124,24 @@ internal class LocalDpiSocks(
                         params.endpointIdentificationAlgorithm = "HTTPS"
                         it.sslParameters = params
                         it.startHandshake()
-                        it.outputStream.write("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                        stage = "HTTP"
+                        it.outputStream.write("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                         it.outputStream.flush()
                         val line = it.inputStream.bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
                         return if (line.startsWith("HTTP/")) line.substringBefore(" ", "") + " " + line.split(" ").getOrElse(1) { "?" } else "нет HTTP"
                     }
-                } catch (e: Exception) { return "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}" }
+                } catch (e: Exception) { return "$stage: ${e.javaClass.simpleName}" }
                 finally { raw?.let { release(it) } }
             }
-            val direct = probeHttp(false)
-            probe.set("example.com напрямую: $direct · через SOCKS: проверка…")
-            if (!closed) probe.set("example.com напрямую: $direct · через SOCKS: ${probeHttp(true)}")
+            val results = linkedMapOf<String, String>()
+            for (host in listOf("example.com", "www.youtube.com", "discord.com")) {
+                if (closed) break
+                results[host] = "${probeHttp(host, false)} / проверка…"
+                probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+                if (closed) break
+                results[host] = results.getValue(host).substringBefore(" / ") + " / " + probeHttp(host, true)
+                probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+            }
         }
     }
 

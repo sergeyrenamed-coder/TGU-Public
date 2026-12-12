@@ -4,6 +4,33 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TlsRecordSplitTest {
+    private fun hello(): ByteArray {
+        val name = "example.com".toByteArray()
+        val sni = byteArrayOf(0, (name.size + 3).toByte(), 0, 0, name.size.toByte()) + name
+        val ext = byteArrayOf(0, 0, 0, sni.size.toByte()) + sni
+        val body = byteArrayOf(3, 3) + ByteArray(32) + byteArrayOf(0, 0, 2, 0x13, 1, 1, 0, 0, ext.size.toByte()) + ext
+        val handshake = byteArrayOf(1, 0, 0, body.size.toByte()) + body
+        return byteArrayOf(22, 3, 1, 0, handshake.size.toByte()) + handshake
+    }
+    @Test fun findsSniAndPreservesWireBytesForTcpSplit() {
+        val record = hello()
+        val offset = requireNotNull(TlsRecordSplit.sniOffset(record))
+        assertEquals("example.com", String(record.copyOfRange(offset, offset + 11)))
+        val parts = TlsRecordSplit.plan(record, 102)
+        assertEquals(2, parts.size)
+        assertArrayEquals(record, parts[0] + parts[1])
+    }
+    @Test fun sniRecordSplitPreservesHandshake() {
+        val record = hello()
+        val parts = TlsRecordSplit.plan(record, 103)
+        assertEquals(2, parts.size)
+        assertArrayEquals(record.drop(5).toByteArray(), parts[0].drop(5).toByteArray() + parts[1].drop(5).toByteArray())
+    }
+    @Test fun truncatedClientHelloDoesNotCrashParser() {
+        val record = hello()
+        for (i in 0 until record.size) assertNull(TlsRecordSplit.sniOffset(record.copyOf(i)))
+    }
+
     @Test fun preservesClientHelloPayload() {
         val record = byteArrayOf(22, 3, 1, 0, 8, 1, 0, 0, 4, 5, 6, 7, 8)
         val parts = TlsRecordSplit.fragment(record, 2)
