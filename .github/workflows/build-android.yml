@@ -2,7 +2,7 @@ name: TGU Android CI
 
 on:
   push:
-    branches: [main, feature/direct-engine]
+    branches: [main, feature/direct-engine, feature/android-dpi]
     paths:
       - "android/**"
       - ".github/workflows/build-android.yml"
@@ -77,6 +77,9 @@ jobs:
             echo "::error::Wrong TGU Android signing certificate. Use the pinned test signing keystore; do not rotate keys."
             exit 1
           fi
+
+      - name: Fetch pinned local TUN adapter
+        run: bash scripts/fetch-dpi-adapter.sh
 
       - name: Build APK and run unit tests
         run: gradle --no-daemon --stacktrace :app:assembleDebug :app:testDebugUnitTest

@@ -1,6 +1,8 @@
 package com.rnmd.tgu
 
 import android.content.Intent
+import com.rnmd.tgu.dpi.DpiScreen
+import com.rnmd.tgu.dpi.DpiRuntime
 import android.os.Build
 import android.os.Bundle
 import android.widget.Toast
@@ -195,7 +197,7 @@ private fun TguTheme(content: @Composable () -> Unit) {
     )
 }
 
-private enum class TguPage { HOME, DIAGNOSTICS, ACCOUNT, SETTINGS }
+private enum class TguPage { HOME, DIAGNOSTICS, ACCOUNT, SETTINGS, DPI }
 
 @Composable
 private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
@@ -204,7 +206,11 @@ private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
     Column(Modifier.fillMaxSize().background(TguBackground)) {
         Box(Modifier.weight(1f)) {
             when (page) {
-                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS })
+                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS }, onDpi = { page = TguPage.DPI })
+                TguPage.DPI -> Column(Modifier.fillMaxSize()) {
+                    ScreenHeader("DPI Lab", "EXPERIMENTAL", onBack = { page = TguPage.HOME })
+                    DpiScreen()
+                }
                 TguPage.DIAGNOSTICS -> Column(Modifier.fillMaxSize()) {
                     ScreenHeader("Диагностика", "")
                     DiagnosticsScreen()
@@ -413,7 +419,7 @@ private fun TguPowerGlyph(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun HomeScreen(onSettings: () -> Unit) {
+private fun HomeScreen(onSettings: () -> Unit, onDpi: () -> Unit) {
     val context = LocalContext.current
     val engine by LocalProxyRuntime.state.collectAsState()
     val running = engine.status == LocalProxyStatus.RUNNING
@@ -454,6 +460,9 @@ private fun HomeScreen(onSettings: () -> Unit) {
                     disabledContainerColor = TguPanel, disabledContentColor = TguMuted),
             ) { Text("Применить в Telegram", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
             Spacer(Modifier.weight(1.25f))
+            val dpi by DpiRuntime.state.collectAsState()
+            SettingsOptionRow("DPI Lab", dpi.label, "⌁", onDpi)
+            Spacer(Modifier.height(8.dp))
         }
     }
 }

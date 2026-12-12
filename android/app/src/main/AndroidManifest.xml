@@ -6,6 +6,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
+    <queries>
+        <package android:name="com.google.android.youtube" />
+        <package android:name="com.discord" />
+        <package android:name="com.android.chrome" />
+        <package android:name="org.mozilla.firefox" />
+    </queries>
     <application
         android:allowBackup="false"
         android:label="@string/app_name"
@@ -31,6 +37,16 @@
                 android:value="User-started device-local MTProto proxy for Telegram traffic" />
         </service>
 
+        <service
+            android:name=".dpi.DpiVpnService"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            android:exported="true"
+            android:foregroundServiceType="specialUse">
+            <intent-filter><action android:name="android.net.VpnService" /></intent-filter>
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
+                android:value="User-started local VPN for selected applications, no remote VPN server" />
+            <meta-data android:name="android.net.VpnService.SUPPORTS_ALWAYS_ON" android:value="false" />
+        </service>
         <activity
             android:name=".MainActivity"
             android:exported="true"
