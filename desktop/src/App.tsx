@@ -82,7 +82,7 @@ const initialStatus: EngineStatus = {
 function App() {
   const [section, setSection] = useState<Section>("overview");
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.2");
+  const [appVersion, setAppVersion] = useState("0.4.3");
   const [rnmdAccount, setRnmdAccount] = useState<RnmdAccount | null>(null);
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [rnmdLoading, setRnmdLoading] = useState(true);
@@ -97,6 +97,11 @@ function App() {
   const [settingsSaving, setSettingsSaving] = useState(false);
   const [engineBusy, setEngineBusy] = useState(false);
   const [notice, setNotice] = useState<{ kind: "info" | "success" | "error"; text: string } | null>(null);
+  useEffect(() => {
+    if (!notice || notice.kind === "error") return;
+    const timer = window.setTimeout(() => setNotice(null), 6000);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const defaultSettings: DesktopSettings = {
     auto_failover_enabled: false,
     check_interval_seconds: 60,
@@ -199,7 +204,7 @@ function App() {
   async function applyProxyToTelegram() {
     try {
       await invoke("engine_open_in_telegram");
-      setNotice({ kind: "success", text: "Локальная ссылка TGU передана Telegram Desktop. Подтверди добавление прокси в окне Telegram." });
+      setNotice({ kind: "success", text: "Подтверди локальный прокси в Telegram." });
     } catch (error) {
       setNotice({ kind: "error", text: String(error) });
     }
@@ -285,7 +290,6 @@ function App() {
     <div className="app-shell">
     <aside className={sidebarExpanded ? "sidebar expanded" : "sidebar collapsed"} aria-label="Навигация TGU">
       <div className="sidebar-head">
-        <div className="brand"><img className="brand-mark" src="/tgu-icon.svg" alt="TGU"/><div className="brand-caption"><b>TGU</b><span>DESKTOP</span></div></div>
         <button className="sidebar-toggle" type="button" onClick={() => setSidebarExpanded(v => !v)}
           aria-label={sidebarExpanded ? "Свернуть боковую панель" : "Развернуть боковую панель"}
           title={sidebarExpanded ? "Свернуть меню" : "Развернуть меню"} aria-expanded={sidebarExpanded}>
@@ -304,26 +308,30 @@ function App() {
           <Settings className="nav-icon" size={19}/><span className="nav-text">Настройки</span></button>
         <button type="button" title={!sidebarExpanded ? "О программе" : undefined} aria-label="О программе" className={section === "about" ? "nav-item active" : "nav-item"} onClick={() => setSection("about")}>
           <CircleHelp className="nav-icon" size={19}/><span className="nav-text">О программе</span></button>
-        <div className="sidebar-version" title={`TGU Desktop v${appVersion}`}>
-          <span className="version-dot"/><span className="version-name">TGU Desktop</span><span className="version-number">v{appVersion}</span>
-        </div>
       </div>
     </aside>
     <main className="main">
       <header className="topbar"><div className="breadcrumbs">{title}</div><div className="topbar-right"><button className="icon-button" title="Обновить" onClick={() => void refreshStatus()}><RefreshCw size={17} className={checking ? "spin" : ""}/></button></div></header>
-      <div className="page">
-        {notice && <div role="status" className={notice.kind === "error" ? "proxy-unsupported" : "panel-footer"}><span>{notice.text}</span><button className="icon-button" aria-label="Закрыть сообщение" onClick={() => setNotice(null)}><X size={14}/></button></div>}
+      {notice && <div role={notice.kind === "error" ? "alert" : "status"} className={notice.kind === "error" ? "notice-toast error" : "notice-toast"}><span>{notice.text}</span><button type="button" aria-label="Закрыть сообщение" onClick={() => setNotice(null)}><X size={16}/></button></div>}
+      <div className={section === "overview" ? "page home-page" : "page"}>
         {section === "overview" ? <>
-          <section className="status-card">
-            <div className="status-main"><div className="status-symbol"><Power size={22}/></div><div><h2>{status.engine_ready ? "TGU включён" : "TGU выключен"}</h2><p>{status.telegram_connected ? "Получен ответ Telegram" : status.engine_ready ? "Ожидаем ответ Telegram" : "Прямое подключение"}</p></div></div>
-            <button className={status.engine_ready ? "button secondary" : "button primary"} disabled={engineBusy || !backendAvailable} onClick={() => void (status.engine_ready ? stopEngine() : startEngine())}><Power size={16}/>{engineBusy ? "…" : status.engine_ready ? "Выключить" : "Включить"}</button>
-          </section>
-          <section className="panel">
-            <div className="connection-row"><div className="connection-info"><b>Маршрут</b><span>{status.engine_ready ? status.current_route : "—"}</span></div></div>
-            <div className="connection-row"><div className="connection-info"><b>Сессии · {status.active_connections}</b><span>↑ {formatBytes(status.bytes_up)} · ↓ {formatBytes(status.bytes_down)} · {formatDuration(status.uptime_seconds)}</span></div></div>
+          <section className="direct-card">
+            <div className="direct-heading">
+              <div className="status-main">
+                <div className={status.engine_ready ? "direct-symbol on" : "direct-symbol"}><Power size={27}/></div>
+                <div><h2>{status.engine_ready ? "TGU включён" : "TGU выключен"}</h2><p>{status.telegram_connected ? "Получен ответ Telegram" : status.engine_ready ? "Ожидаем ответ Telegram" : "Прямое подключение"}</p></div>
+              </div>
+              <button className={status.engine_ready ? "button secondary" : "button primary"} disabled={engineBusy || !backendAvailable} onClick={() => void (status.engine_ready ? stopEngine() : startEngine())}>{engineBusy ? "…" : status.engine_ready ? "Выключить" : "Включить"}</button>
+            </div>
+            <dl className="direct-details">
+              <div><dt>Маршрут</dt><dd>{status.engine_ready ? status.current_route : "—"}</dd></div>
+              <div><dt>Сессии</dt><dd>{status.active_connections}</dd></div>
+              <div><dt>Трафик</dt><dd>↑ {formatBytes(status.bytes_up)} · ↓ {formatBytes(status.bytes_down)}</dd></div>
+              <div><dt>Время работы</dt><dd>{status.engine_ready ? formatDuration(status.uptime_seconds) : "—"}</dd></div>
+            </dl>
             {status.last_error && <div className="proxy-unsupported">{status.last_error}</div>}
             {!backendAvailable && <div className="proxy-unsupported">Движок недоступен.</div>}
-            <button className="quick-action" disabled={!status.engine_ready} onClick={() => void applyProxyToTelegram()}><span><ExternalLink size={17}/></span><div><b>Применить в Telegram</b></div><ChevronRight size={16}/></button>
+            <button className="direct-apply" disabled={!status.engine_ready} onClick={() => void applyProxyToTelegram()}><ExternalLink size={16}/><span>Применить в Telegram</span><ChevronRight size={16}/></button>
           </section>
         </> : section === "settings" ? <>
           <div className="page-heading"><h1>Настройки</h1><button className="button primary" disabled={!desktopSettings || settingsSaving} onClick={() => void saveDesktopSettings()}>Сохранить</button></div>

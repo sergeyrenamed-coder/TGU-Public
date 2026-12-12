@@ -6,6 +6,10 @@ import android.os.Bundle
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -426,17 +430,17 @@ private fun HomeScreen(onSettings: () -> Unit) {
             verticalAlignment = Alignment.CenterVertically) {
             Text("TGU", color = TguText, fontSize = 27.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
             Box(Modifier.width(48.dp).height(48.dp).clickable(onClick = onSettings), contentAlignment = Alignment.Center) {
-                TguSlidersGlyph(TguMuted)
+                TguSlidersGlyph(TguText)
             }
         }
-        Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center,
-            horizontalAlignment = Alignment.CenterHorizontally) {
+        Column(Modifier.weight(1f).fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
+            Spacer(Modifier.weight(0.75f))
             ConnectionPowerControl(status = engine.status, detail = engine.detail, onPowerClick = ::toggleEngine)
             if (engine.status == LocalProxyStatus.ERROR) {
                 Text(engine.detail, color = TguMuted, fontSize = 11.sp,
                     textAlign = androidx.compose.ui.text.style.TextAlign.Center)
             }
-            OutlinedButton(
+            Button(
                 onClick = {
                     try {
                         context.startActivity(Intent(Intent.ACTION_VIEW, LocalProxySettingsStore(context.applicationContext).telegramProxyUri()))
@@ -444,11 +448,12 @@ private fun HomeScreen(onSettings: () -> Unit) {
                         Toast.makeText(context, "Не удалось открыть Telegram", Toast.LENGTH_LONG).show()
                     }
                 },
-                modifier = Modifier.fillMaxWidth().height(52.dp),
+                modifier = Modifier.widthIn(max = 300.dp).fillMaxWidth().height(48.dp),
                 enabled = running, shape = RoundedCornerShape(12.dp),
-                border = BorderStroke(1.dp, TguStroke),
-                colors = ButtonDefaults.outlinedButtonColors(contentColor = TguText, disabledContentColor = TguMuted),
-            ) { Text("Применить в Telegram", fontSize = 13.sp) }
+                colors = ButtonDefaults.buttonColors(containerColor = TguPanelRaised, contentColor = TguText,
+                    disabledContainerColor = TguPanel, disabledContentColor = TguMuted),
+            ) { Text("Применить в Telegram", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
+            Spacer(Modifier.weight(1.25f))
         }
     }
 }
@@ -463,6 +468,7 @@ private fun ConnectionPowerControl(
     val starting = status == LocalProxyStatus.STARTING
     val stopping = status == LocalProxyStatus.STOPPING
     val canToggle = !starting && !stopping
+    val powerState by animateFloatAsState(targetValue = if (running) 1f else 0f, animationSpec = tween(220), label = "power")
     val hint = when {
         running -> "TGU включён"
         starting -> "Подключение..."
@@ -473,26 +479,26 @@ private fun ConnectionPowerControl(
     }
 
     Column(
-        Modifier.fillMaxWidth().padding(vertical = 20.dp),
+        Modifier.fillMaxWidth().padding(bottom = 20.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         Card(
-            modifier = Modifier.width(76.dp).height(76.dp)
+            modifier = Modifier.width(108.dp).height(108.dp)
                 .clickable(enabled = canToggle, onClick = onPowerClick),
             shape = RoundedCornerShape(100.dp),
-            colors = CardDefaults.cardColors(containerColor = TguPanelRaised),
-            border = BorderStroke(1.dp, TguMuted),
+            colors = CardDefaults.cardColors(containerColor = lerp(TguPanelRaised, TguText, powerState)),
         ) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                TguPowerGlyph(TguText, Modifier.width(30.dp).height(30.dp))
+                TguPowerGlyph(lerp(TguText, TguBackground, powerState), Modifier.width(40.dp).height(40.dp))
             }
         }
         Text(
             hint,
-            color = TguMuted,
-            fontSize = 11.sp,
-            lineHeight = 15.sp,
+            color = if (running) TguText else TguMuted,
+            fontSize = 16.sp,
+            fontWeight = FontWeight.Medium,
+            lineHeight = 21.sp,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
             maxLines = 2,
         )
