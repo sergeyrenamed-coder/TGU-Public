@@ -119,7 +119,7 @@ internal object TlsRecordSplit {
     }
 
     /** Preserve non-TLS traffic and partial EOF without changing payload. */
-    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, onSplit: () -> Unit) {
+    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, selectMode: ((String?) -> Int)? = null, onSplit: () -> Unit) {
         val first = input.read()
         if (first < 0) return
         if (first != 22 || offset == 0) { out.write(first); out.flush(); return }
@@ -140,10 +140,12 @@ internal object TlsRecordSplit {
             if (n < 0) { out.write(record, 0, filled); out.flush(); return }
             filled += n
         }
-        onHello(hostname(record))
-        val parts = plan(record, offset)
+        val host = hostname(record)
+        onHello(host)
+        val mode = selectMode?.invoke(host) ?: offset
+        val parts = plan(record, mode)
         for ((i, part) in parts.withIndex()) {
-            if (i > 0 && offset in listOf(101, 102, 104, 105, 106)) Thread.sleep(20)
+            if (i > 0 && mode in listOf(101, 102, 104, 105, 106)) Thread.sleep(20)
             out.write(part); out.flush()
         }
         if (parts.size > 1) onSplit()

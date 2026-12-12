@@ -42,6 +42,7 @@ class DpiVpnService : VpnService() {
                 detail = "Маршрут: ${if (ipv6Enabled) "IPv4 + IPv6" else "IPv4 (IPv6 недоступен)"}\n" +
                     "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
                     "TCP трафик: ↑${socks.tcpUp.get()} B ↓${socks.tcpDown.get()} B · Split: ${socks.splits.get()}\n" +
+                    "Adaptive: ${socks.adaptiveSummary()} · timeout: ${socks.adaptiveTimeouts.get()}\n" +
                     "GoogleVideo TLS: ${socks.mediaSessions.get()} · ответ: ${socks.mediaResponded.get()} · закрыто без ответа: ${socks.mediaNoResponse.get()} · ↓${socks.mediaDown.get()} B\n" +
                     "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
                     "QUIC отброшено: ${socks.quicDropped.get()} · SOCKS ошибки: ${socks.protocolErrors.get()} · UDP ошибки: ${socks.udpErrors.get()}\n" +
@@ -68,7 +69,7 @@ class DpiVpnService : VpnService() {
             val apps = intent.getStringArrayListExtra(APPS).orEmpty().filter { it in DpiRuntime.apps }
             require(apps.isNotEmpty()) { "Выбери приложения" }
             val offset = intent.getIntExtra(SPLIT, 1)
-            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106))
+            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 200))
             val connectivity = getSystemService(ConnectivityManager::class.java)
             fun usable(n: android.net.Network): Boolean {
                 val caps = connectivity.getNetworkCapabilities(n) ?: return false
@@ -102,7 +103,31 @@ class DpiVpnService : VpnService() {
                 try { builder.addAllowedApplication(app); count++ } catch (_: android.content.pm.PackageManager.NameNotFoundException) {}
             }
             require(count > 0) { "Выбранные приложения не установлены" }
-            val socks = LocalDpiSocks(this, network, offset, intent.getBooleanExtra(QUIC, true))
+            val adaptive = if (offset == 200) {
+                val signature = (connectivity.getNetworkCapabilities(network)?.let {
+                    listOf(it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI), it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
+                }.toString() + "|" + link?.routes?.map { it.toString() }?.sorted().toString() + "|" +
+                    dns.map { it.hostAddress }.sortedBy { it }.toString())
+                val key = java.security.MessageDigest.getInstance("SHA-256")
+                    .digest(signature.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }.take(24)
+                val prefs = getSharedPreferences("dpi_adaptive_v1", MODE_PRIVATE)
+                AdaptivePolicy(
+                    restore = { group ->
+                        val k = "$key:$group"
+                        if (System.currentTimeMillis() - prefs.getLong("$k:time", 0) in 0..86_400_000L)
+                            prefs.getInt(k, -1).takeIf { it >= 0 } else null
+                    },
+                    persist = { group, mode ->
+                        val k = "$key:$group"
+                        prefs.edit().putInt(k, mode).putLong("$k:time", System.currentTimeMillis()).apply()
+                    },
+                    forget = { group ->
+                        val k = "$key:$group"
+                        prefs.edit().remove(k).remove("$k:time").apply()
+                    }
+                )
+            } else null
+            val socks = LocalDpiSocks(this, network, offset, intent.getBooleanExtra(QUIC, true), adaptive)
             proxy = socks
             socks.start()
             val fd = builder.establish() ?: error("VPN не разрешён")

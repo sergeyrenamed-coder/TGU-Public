@@ -14,7 +14,8 @@ import java.util.concurrent.atomic.AtomicLong
 /** Authenticated loopback SOCKS5. Every outbound socket is protected from the local VPN. */
 internal class LocalDpiSocks(
     private val vpn: VpnService, private val network: Network,
-    private val splitOffset: Int, private val suppressQuic: Boolean
+    private val splitOffset: Int, private val suppressQuic: Boolean,
+    private val adaptive: AdaptivePolicy? = null
 ) : Closeable {
     private val loop = InetAddress.getByName("127.0.0.1")
     private val server = ServerSocket(0, 64, loop)
@@ -31,6 +32,8 @@ internal class LocalDpiSocks(
     val mediaResponded = AtomicLong()
     val mediaDown = AtomicLong()
     val mediaNoResponse = AtomicLong()
+    val adaptiveTimeouts = AtomicLong()
+    fun adaptiveSummary(): String = adaptive?.summary() ?: "Ручной режим"
     val udpCount = AtomicLong()
     val errors = AtomicLong()
     val tcpAttempts = AtomicLong()
@@ -233,6 +236,12 @@ internal class LocalDpiSocks(
             tcpCount.incrementAndGet()
             val isMedia = java.util.concurrent.atomic.AtomicBoolean(false)
             val responded = java.util.concurrent.atomic.AtomicBoolean(false)
+            val trial = AtomicReference<AdaptivePolicy.Trial?>(null)
+            val helloSentAt = AtomicLong(0)
+            val trialBytes = AtomicLong(0)
+            val clientEnded = java.util.concurrent.atomic.AtomicBoolean(false)
+            val rewarded = java.util.concurrent.atomic.AtomicBoolean(false)
+            if (adaptive != null && port == 443) remote.soTimeout = 1000
             val up = workers.submit {
                 try {
                     val target = remote.getOutputStream()
@@ -242,20 +251,47 @@ internal class LocalDpiSocks(
                                 isMedia.set(true)
                                 mediaSessions.incrementAndGet()
                             }
-                        }) { splits.incrementAndGet() }
+                        }, selectMode = if (adaptive != null) { host ->
+                            val chosen = adaptive.choose(host)
+                            trial.set(chosen)
+                            chosen?.mode ?: 0
+                        } else null) { splits.incrementAndGet() }
+                    if (trial.get() != null) helloSentAt.set(System.nanoTime())
                     copyCounted(input, target, tcpUp)
+                    clientEnded.set(true)
                     runCatching { remote.shutdownOutput() }
-                } catch (_: Exception) { release(remote) }
+                } catch (_: Exception) { clientEnded.set(true); release(remote) }
             }
             try {
-                copyCounted(remote.getInputStream(), out, tcpDown) { n ->
+                val stream = remote.getInputStream()
+                val buffer = ByteArray(16384)
+                while (!closed) {
+                    val n = try { stream.read(buffer) } catch (e: SocketTimeoutException) {
+                        val sent = helloSentAt.get()
+                        if (sent > 0 && trialBytes.get() == 0L && System.nanoTime() - sent >= 12_000_000_000L) {
+                            adaptiveTimeouts.incrementAndGet()
+                            break
+                        }
+                        continue
+                    }
+                    if (n < 0) break
+                    out.write(buffer, 0, n)
+                    tcpDown.addAndGet(n.toLong())
                     if (isMedia.get()) {
                         if (responded.compareAndSet(false, true)) mediaResponded.incrementAndGet()
                         mediaDown.addAndGet(n.toLong())
                     }
+                    val total = trialBytes.addAndGet(n.toLong())
+                    val t = trial.get()
+                    if (t != null && total >= t.threshold && rewarded.compareAndSet(false, true)) {
+                        adaptive?.success(t)
+                    }
                 }
                 out.flush()
             } finally {
+                if (!closed && !clientEnded.get() && helloSentAt.get() > 0 && trialBytes.get() == 0L) {
+                    trial.get()?.let { adaptive?.failure(it) }
+                }
                 if (isMedia.get() && !responded.get()) mediaNoResponse.incrementAndGet()
                 release(client); release(remote); up.cancel(true)
             }

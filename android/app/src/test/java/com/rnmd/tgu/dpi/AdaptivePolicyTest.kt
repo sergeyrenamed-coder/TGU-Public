@@ -1,0 +1,38 @@
+package com.rnmd.tgu.dpi
+
+import org.junit.Assert.*
+import org.junit.Test
+
+class AdaptivePolicyTest {
+    @Test fun startsWithCombinedAndIsolatesServiceGroups() {
+        val p = AdaptivePolicy()
+        val discord = p.choose("gateway.discord.gg")!!
+        assertEquals(104, discord.mode)
+        repeat(3) { p.choose("rr1.googlevideo.com") }
+        assertEquals(105, p.choose("rr2.googlevideo.com")!!.mode)
+        assertEquals(104, p.choose("discord.com")!!.mode)
+        assertNull(p.choose("evil-discord.com"))
+        assertNull(p.choose(null))
+    }
+    @Test fun remembersMediaOnlyOnStrongEvidenceAndIgnoresStaleFailures() {
+        val saved = mutableMapOf<String, Int>()
+        val p = AdaptivePolicy(persist = { g, m -> saved[g] = m })
+        val first = p.choose("rr1.googlevideo.com")!!
+        assertEquals(262144L, first.threshold)
+        p.choose("rr1.googlevideo.com"); p.choose("rr1.googlevideo.com")
+        val second = p.choose("rr1.googlevideo.com")!!
+        repeat(3) { p.failure(first) }
+        p.success(second)
+        assertEquals(105, saved["media"])
+        repeat(10) { assertEquals(105, p.choose("rr1.googlevideo.com")!!.mode) }
+    }
+    @Test fun rotatesAfterTwoFailuresAndRestoresSavedMode() {
+        val p = AdaptivePolicy(restore = { if (it == "discord") 103 else null })
+        val t = p.choose("discord.com")!!
+        assertEquals(103, t.mode)
+        p.failure(t)
+        assertEquals(103, p.choose("discord.com")!!.mode)
+        p.failure(t)
+        assertEquals(101, p.choose("discord.com")!!.mode)
+    }
+}
