@@ -18,7 +18,8 @@ android {
     defaultConfig {
         applicationId = "com.rnmd.tgu"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        minSdk = 26
+        // Experimental TUN adapter requires Android 10+.
+        minSdk = 29
         targetSdk = 36
         versionCode = 27
         versionName = "0.9.8"

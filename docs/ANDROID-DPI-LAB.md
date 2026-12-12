@@ -10,3 +10,5 @@ Native TUN forwarding uses HevSocks5Tunnel 2.21.0 (MIT, pinned AAR SHA-256; fetc
 5. Stop DPI to restore ordinary routes. Android permits one VPN at a time; user consent required. Games and Telegram excluded by allowlist. No automatic start, no remote telemetry.
 
 Limitations: no adaptive strategy selection, IP-level blocking cannot be solved by TLS splitting, no low-level desync, no domain classifier inside selected apps, app list fixed, no real device validation. The adapter AAR is external code, not an external network relay. No public release.
+
+Experimental APK requires Android 10 (API 29) or later, matching the pinned TUN adapter. The Direct-only branch retains its original API 26 minimum.
