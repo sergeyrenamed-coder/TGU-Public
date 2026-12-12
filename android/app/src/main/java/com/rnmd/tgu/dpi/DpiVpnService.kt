@@ -29,6 +29,7 @@ class DpiVpnService : VpnService() {
     private var tun: ParcelFileDescriptor? = null
     private var proxy: LocalDpiSocks? = null
     private var nativeStarted = false
+    private var ipv6Enabled = true
     private val tick = object : Runnable {
         override fun run() {
             val socks = proxy ?: return
@@ -38,7 +39,8 @@ class DpiVpnService : VpnService() {
             }
             DpiRuntime.set(DpiStatus(
                 "DPI включён", active = true,
-                detail = "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
+                detail = "Маршрут: ${if (ipv6Enabled) "IPv4 + IPv6" else "IPv4 (IPv6 недоступен)"}\n" +
+                    "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
                     "TCP трафик: ↑${socks.tcpUp.get()} B ↓${socks.tcpDown.get()} B · Split: ${socks.splits.get()}\n" +
                     "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
                     "QUIC отброшено: ${socks.quicDropped.get()} · SOCKS ошибки: ${socks.protocolErrors.get()} · UDP ошибки: ${socks.udpErrors.get()}\n" +
@@ -78,13 +80,22 @@ class DpiVpnService : VpnService() {
                 }
                 ?: connectivity.allNetworks.firstOrNull(::usable)
                 ?: error("Нет физической сети Wi-Fi/мобильной связи")
-            val dns = connectivity.getLinkProperties(network)?.dnsServers.orEmpty()
+            val link = connectivity.getLinkProperties(network)
+            val dns = link?.dnsServers.orEmpty()
+            val hasIpv6Default = link?.routes?.any {
+                it.isDefaultRoute && it.destination.address is java.net.Inet6Address
+            } == true
+            val hasIpv4Dns = dns.any { it is java.net.Inet4Address }
+            // Do not announce a default IPv6 route over an IPv4-only link.
+            // Keep dual-stack when link information is missing or DNS requires IPv6.
+            ipv6Enabled = link == null || hasIpv6Default ||
+                (!hasIpv4Dns && dns.any { it is java.net.Inet6Address })
             val builder = Builder().setSession("TGU DPI Lab").setMtu(1500)
                 .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0)
-                .addAddress("fd00:198:18::1", 64).addRoute("::", 0)
                 .setUnderlyingNetworks(arrayOf(network))
+            if (ipv6Enabled) builder.addAddress("fd00:198:18::1", 64).addRoute("::", 0)
             if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
-            dns.forEach { builder.addDnsServer(it) }
+            dns.filter { ipv6Enabled || it is java.net.Inet4Address }.forEach { builder.addDnsServer(it) }
             var count = 0
             for (app in apps.distinct()) {
                 try { builder.addAllowedApplication(app); count++ } catch (_: android.content.pm.PackageManager.NameNotFoundException) {}
@@ -100,7 +111,7 @@ class DpiVpnService : VpnService() {
                 tunnel:
                   mtu: 1500
                   ipv4: 198.18.0.1
-                  ipv6: 'fd00:198:18::1'
+                  ${if (ipv6Enabled) "ipv6: 'fd00:198:18::1'" else "# IPv4 only"}
                 socks5:
                   address: 127.0.0.1
                   port: ${socks.port}
