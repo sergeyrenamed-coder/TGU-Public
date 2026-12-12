@@ -12,12 +12,16 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 @Composable
 internal fun DpiScreen() {
+    val foreground = Color(0xFFF5F5F5)
+    val muted = Color(0xFFA3A3A3)
     val context = LocalContext.current
     val prefs = remember { context.getSharedPreferences("dpi_lab", 0) }
     val installed = remember { DpiRuntime.apps.filterKeys { runCatching { context.packageManager.getApplicationInfo(it, 0) }.isSuccess } }
@@ -38,45 +42,48 @@ internal fun DpiScreen() {
         else DpiRuntime.set(DpiStatus("VPN не разрешён"))
     }
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(20.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text(status.label, fontSize = 14.sp)
-        Text("Только выбранные приложения. Без удалённого VPN-сервера. Telegram Direct работает отдельно.", fontSize = 12.sp)
-        Text("Приложения", style = MaterialTheme.typography.titleMedium)
-        if (installed.isEmpty()) Text("Установи YouTube, Discord, Chrome или Firefox.")
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(status.label, color = foreground, fontSize = 14.sp, fontWeight = FontWeight.Medium)
+        Text("Только выбранные приложения. Без удалённого VPN-сервера.", color = muted, fontSize = 12.sp)
+        HorizontalDivider(color = Color(0xFF292929))
+        Text("Приложения", color = foreground, style = MaterialTheme.typography.titleMedium)
+        if (installed.isEmpty()) Text("Установи YouTube, Discord, Chrome или Firefox.", color = muted)
         for ((pkg, label) in installed) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                Text(label, Modifier.weight(1f))
+                Text(label, Modifier.weight(1f), color = foreground)
                 Switch(checked = pkg in selected, enabled = !status.active && !status.busy, onCheckedChange = {
                     selected = if (it) selected + pkg else selected - pkg
                     prefs.edit().putStringSet("apps", selected).apply()
                 })
             }
         }
-        Text("TLS-стратегия", style = MaterialTheme.typography.titleMedium)
+        HorizontalDivider(color = Color(0xFF292929))
+        Text("TLS-стратегия", color = foreground, style = MaterialTheme.typography.titleMedium)
         for ((value, label) in listOf(0 to "Контроль (без разделения)", 1 to "Split 1", 2 to "Split 2", 8 to "Split 8")) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = split == value, enabled = !status.active && !status.busy, onClick = {
                     split = value; prefs.edit().putInt("split", value).apply()
                 })
-                Text(label)
+                Text(label, color = foreground)
             }
         }
+        HorizontalDivider(color = Color(0xFF292929))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
-                Text("Отключить QUIC")
-                Text("UDP/443 только выбранных приложений; для проверки TCP.", fontSize = 11.sp)
+                Text("Отключить QUIC", color = foreground)
+                Text("UDP/443 только выбранных приложений.", color = muted, fontSize = 11.sp)
             }
             Switch(checked = quic, enabled = !status.active && !status.busy, onCheckedChange = {
                 quic = it; prefs.edit().putBoolean("quic", it).apply()
             })
         }
-        Button(modifier = Modifier.fillMaxWidth(), enabled = !status.busy && (status.active || selected.isNotEmpty()), onClick = {
+        Button(modifier = Modifier.fillMaxWidth().height(48.dp), colors = ButtonDefaults.buttonColors(containerColor = foreground, contentColor = Color(0xFF090909)), enabled = !status.busy && (status.active || selected.isNotEmpty()), onClick = {
             if (status.active) context.startService(Intent(context, DpiVpnService::class.java).setAction(DpiVpnService.STOP))
             else {
                 val request = VpnService.prepare(context)
                 if (request == null) start() else permission.launch(request)
             }
         }) { Text(if (status.active) "Выключить DPI" else "Включить DPI") }
-        Text("Эксперимент: успешный запуск VPN не означает, что сервис разблокирован. Проверь видео и сообщения вручную.", fontSize = 11.sp)
+        Text("Проверь видео и сообщения вручную.", color = muted, fontSize = 11.sp)
     }
 }
