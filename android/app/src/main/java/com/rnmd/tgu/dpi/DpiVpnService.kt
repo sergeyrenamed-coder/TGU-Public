@@ -42,6 +42,7 @@ class DpiVpnService : VpnService() {
                 detail = "Маршрут: ${if (ipv6Enabled) "IPv4 + IPv6" else "IPv4 (IPv6 недоступен)"}\n" +
                     "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
                     "TCP трафик: ↑${socks.tcpUp.get()} B ↓${socks.tcpDown.get()} B · Split: ${socks.splits.get()}\n" +
+                    "GoogleVideo TLS: ${socks.mediaSessions.get()} · ответ: ${socks.mediaResponded.get()} · закрыто без ответа: ${socks.mediaNoResponse.get()} · ↓${socks.mediaDown.get()} B\n" +
                     "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
                     "QUIC отброшено: ${socks.quicDropped.get()} · SOCKS ошибки: ${socks.protocolErrors.get()} · UDP ошибки: ${socks.udpErrors.get()}\n" +
                     "Последняя ошибка: ${socks.lastError.get()}\nHTTPS: напрямую / через SOCKS\n${socks.probe.get()}"
@@ -67,7 +68,7 @@ class DpiVpnService : VpnService() {
             val apps = intent.getStringArrayListExtra(APPS).orEmpty().filter { it in DpiRuntime.apps }
             require(apps.isNotEmpty()) { "Выбери приложения" }
             val offset = intent.getIntExtra(SPLIT, 1)
-            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104))
+            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106))
             val connectivity = getSystemService(ConnectivityManager::class.java)
             fun usable(n: android.net.Network): Boolean {
                 val caps = connectivity.getNetworkCapabilities(n) ?: return false

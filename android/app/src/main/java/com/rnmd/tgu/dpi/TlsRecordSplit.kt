@@ -62,12 +62,49 @@ internal object TlsRecordSplit {
         return null
     }
 
+    fun hostname(record: ByteArray): String? {
+        val p = sniOffset(record) ?: return null
+        val len = ((record[p - 2].toInt() and 255) shl 8) or (record[p - 1].toInt() and 255)
+        if (p + len > record.size) return null
+        return String(record, p, len, Charsets.US_ASCII).lowercase(java.util.Locale.ROOT)
+    }
+
+    fun isMediaHost(host: String?): Boolean =
+        host == "googlevideo.com" || host?.endsWith(".googlevideo.com") == true
+
+    private fun mediaPlan(record: ByteArray, mode: Int, sni: Int, host: String): List<ByteArray> {
+        val suffix = sni + host.lastIndexOf("googlevideo.com")
+        val cuts = listOf(1, sni + 1, suffix + 3, suffix + 8)
+            .filter { it in 1 until record.size }.distinct().sorted()
+        if (mode == 105) {
+            // Preserve TLS wire bytes; split the first write and selected hostname boundaries.
+            return (listOf(0) + cuts + record.size).zipWithNext { x, y -> record.copyOfRange(x, y) }
+        }
+        // Split handshake payload into multiple valid TLS records, preserving every byte.
+        val payloadCuts = listOf(sni + 1, suffix + 3, suffix + 8)
+            .map { it - 5 }.filter { it in 1 until record.size - 5 }.distinct().sorted()
+        val parts = (listOf(0) + payloadCuts + (record.size - 5)).zipWithNext { x, y ->
+            val n = y - x
+            byteArrayOf(record[0], record[1], record[2], (n shr 8).toByte(), n.toByte()) +
+                record.copyOfRange(5 + x, 5 + y)
+        }
+        return parts.flatMapIndexed { i, part ->
+            if (i == 0) listOf(part.copyOfRange(0, 1), part.copyOfRange(1, part.size)) else listOf(part)
+        }
+    }
+
     // 0=control; 1/2/8=legacy TLS record offsets;
     // 101=TCP write split at byte 1; 102=TCP write split inside SNI;
     // 103=TLS record split inside SNI; 104=combined SNI record and TCP write split.
     fun plan(record: ByteArray, mode: Int): List<ByteArray> {
         if (record.size < 7 || record[0].toInt() != 22 ||
             record[1].toInt() != 3 || record[5].toInt() != 1) return listOf(record)
+        if (mode in 105..106) {
+            val host = hostname(record)
+            val sni = sniOffset(record)
+            if (sni != null && host != null && isMediaHost(host)) return mediaPlan(record, mode, sni, host)
+            return plan(record, 104)
+        }
         val sni = if (mode in 102..104) sniOffset(record) else null
         val boundary = sni?.plus(1)
         return when (mode) {
@@ -82,7 +119,7 @@ internal object TlsRecordSplit {
     }
 
     /** Preserve non-TLS traffic and partial EOF without changing payload. */
-    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onSplit: () -> Unit) {
+    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, onSplit: () -> Unit) {
         val first = input.read()
         if (first < 0) return
         if (first != 22 || offset == 0) { out.write(first); out.flush(); return }
@@ -103,9 +140,10 @@ internal object TlsRecordSplit {
             if (n < 0) { out.write(record, 0, filled); out.flush(); return }
             filled += n
         }
+        onHello(hostname(record))
         val parts = plan(record, offset)
         for ((i, part) in parts.withIndex()) {
-            if (i > 0 && offset in listOf(101, 102, 104)) Thread.sleep(20)
+            if (i > 0 && offset in listOf(101, 102, 104, 105, 106)) Thread.sleep(20)
             out.write(part); out.flush()
         }
         if (parts.size > 1) onSplit()

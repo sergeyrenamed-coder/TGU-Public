@@ -4,13 +4,42 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class TlsRecordSplitTest {
-    private fun hello(): ByteArray {
-        val name = "example.com".toByteArray()
+    private fun hello(host: String = "example.com"): ByteArray {
+        val name = host.toByteArray()
         val sni = byteArrayOf(0, (name.size + 3).toByte(), 0, 0, name.size.toByte()) + name
         val ext = byteArrayOf(0, 0, 0, sni.size.toByte()) + sni
         val body = byteArrayOf(3, 3) + ByteArray(32) + byteArrayOf(0, 0, 2, 0x13, 1, 1, 0, 0, ext.size.toByte()) + ext
         val handshake = byteArrayOf(1, 0, 0, body.size.toByte()) + body
         return byteArrayOf(22, 3, 1, 0, handshake.size.toByte()) + handshake
+    }
+    @Test fun mediaProfilesKeepNonMediaCombinedUnchanged() {
+        val record = hello("discord.com")
+        for (mode in listOf(105, 106)) {
+            val expected = TlsRecordSplit.plan(record, 104)
+            val actual = TlsRecordSplit.plan(record, mode)
+            assertEquals(expected.size, actual.size)
+            expected.zip(actual).forEach { (x, y) -> assertArrayEquals(x, y) }
+        }
+    }
+    @Test fun mediaTcpPreservesWireBytes() {
+        val record = hello("rr1---sn-test.googlevideo.com")
+        assertTrue(TlsRecordSplit.isMediaHost(TlsRecordSplit.hostname(record)))
+        val parts = TlsRecordSplit.plan(record, 105)
+        assertTrue(parts.size > 3)
+        assertArrayEquals(record, parts.fold(ByteArray(0)) { x, y -> x + y })
+        assertFalse(TlsRecordSplit.isMediaHost("notgooglevideo.com"))
+    }
+    @Test fun mediaTlsPreservesHandshakePayload() {
+        val record = hello("rr1---sn-test.googlevideo.com")
+        val bytes = TlsRecordSplit.plan(record, 106).fold(ByteArray(0)) { x, y -> x + y }
+        var p = 0
+        val payload = java.io.ByteArrayOutputStream()
+        while (p < bytes.size) {
+            val n = ((bytes[p + 3].toInt() and 255) shl 8) or (bytes[p + 4].toInt() and 255)
+            payload.write(bytes, p + 5, n)
+            p += 5 + n
+        }
+        assertArrayEquals(record.copyOfRange(5, record.size), payload.toByteArray())
     }
     @Test fun findsSniAndPreservesWireBytesForTcpSplit() {
         val record = hello()

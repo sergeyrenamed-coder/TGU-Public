@@ -27,6 +27,10 @@ internal class LocalDpiSocks(
     val password = ByteArray(24).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it.toInt() and 255) }
     val tcpCount = AtomicLong()
     val splits = AtomicLong()
+    val mediaSessions = AtomicLong()
+    val mediaResponded = AtomicLong()
+    val mediaDown = AtomicLong()
+    val mediaNoResponse = AtomicLong()
     val udpCount = AtomicLong()
     val errors = AtomicLong()
     val tcpAttempts = AtomicLong()
@@ -56,13 +60,14 @@ internal class LocalDpiSocks(
         lastError.set("$stage: $kind · ${e.message.orEmpty().take(180)}")
     }
 
-    private fun copyCounted(input: InputStream, output: OutputStream, counter: AtomicLong) {
+    private fun copyCounted(input: InputStream, output: OutputStream, counter: AtomicLong, onBytes: (Int) -> Unit = {}) {
         val buffer = ByteArray(16384)
         while (true) {
             val n = input.read(buffer)
             if (n < 0) return
             output.write(buffer, 0, n)
             counter.addAndGet(n.toLong())
+            onBytes(n)
         }
     }
 
@@ -226,16 +231,34 @@ internal class LocalDpiSocks(
         try {
             reply(out, 0)
             tcpCount.incrementAndGet()
+            val isMedia = java.util.concurrent.atomic.AtomicBoolean(false)
+            val responded = java.util.concurrent.atomic.AtomicBoolean(false)
             val up = workers.submit {
                 try {
                     val target = remote.getOutputStream()
-                    if (port == 443 && splitOffset > 0) TlsRecordSplit.sendFirst(input, target, splitOffset) { splits.incrementAndGet() }
+                    if (port == 443 && splitOffset > 0) TlsRecordSplit.sendFirst(input, target, splitOffset,
+                        onHello = { host ->
+                            if (TlsRecordSplit.isMediaHost(host)) {
+                                isMedia.set(true)
+                                mediaSessions.incrementAndGet()
+                            }
+                        }) { splits.incrementAndGet() }
                     copyCounted(input, target, tcpUp)
                     runCatching { remote.shutdownOutput() }
                 } catch (_: Exception) { release(remote) }
             }
-            try { copyCounted(remote.getInputStream(), out, tcpDown); out.flush() }
-            finally { release(client); release(remote); up.cancel(true) }
+            try {
+                copyCounted(remote.getInputStream(), out, tcpDown) { n ->
+                    if (isMedia.get()) {
+                        if (responded.compareAndSet(false, true)) mediaResponded.incrementAndGet()
+                        mediaDown.addAndGet(n.toLong())
+                    }
+                }
+                out.flush()
+            } finally {
+                if (isMedia.get() && !responded.get()) mediaNoResponse.incrementAndGet()
+                release(client); release(remote); up.cancel(true)
+            }
         } finally { release(remote) }
     }
 
