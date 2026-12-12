@@ -53,7 +53,7 @@ internal class LocalDpiSocks(
             is EOFException -> "EOF"
             else -> e.javaClass.simpleName
         }
-        lastError.set("$stage: $kind")
+        lastError.set("$stage: $kind · ${e.message.orEmpty().take(180)}")
     }
 
     private fun copyCounted(input: InputStream, output: OutputStream, counter: AtomicLong) {
@@ -69,9 +69,13 @@ internal class LocalDpiSocks(
     private fun protectedTcp(): Socket {
         val socket = track(Socket())
         try {
-            if (!vpn.protect(socket)) throw IOException("protect failed")
-            network.bindSocket(socket)
-            socket.tcpNoDelay = true
+            // Android Socket() can defer allocation of the native descriptor.
+            // Set a socket option first, before VpnService.protect accesses the fd.
+            try { socket.tcpNoDelay = true }
+            catch (e: Exception) { throw IOException("TCP fd init: ${e.javaClass.simpleName}", e) }
+            if (!vpn.protect(socket)) throw IOException("protect failed (initialized TCP fd)")
+            try { network.bindSocket(socket) }
+            catch (e: Exception) { throw IOException("Network.bindSocket: ${e.message ?: e.javaClass.simpleName}", e) }
             return socket
         } catch (e: Exception) { release(socket); throw e }
     }
@@ -124,7 +128,7 @@ internal class LocalDpiSocks(
                         val line = it.inputStream.bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
                         return if (line.startsWith("HTTP/")) line.substringBefore(" ", "") + " " + line.split(" ").getOrElse(1) { "?" } else "нет HTTP"
                     }
-                } catch (e: Exception) { return e.javaClass.simpleName }
+                } catch (e: Exception) { return "${e.javaClass.simpleName}: ${e.message.orEmpty().take(120)}" }
                 finally { raw?.let { release(it) } }
             }
             val direct = probeHttp(false)
