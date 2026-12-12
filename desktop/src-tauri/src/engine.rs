@@ -777,7 +777,7 @@ async fn handle_client(
         let dc_index = client_crypto.dc_index;
         let dc = dc_index.unsigned_abs() as i32;
         let media = dc_index < 0;
-        let selected_upstream = if settings.direct_only { None } else { selected_upstream.read()
+        let selected_upstream = if !settings.external_relay_allowed() { None } else { selected_upstream.read()
             .ok()
             .and_then(|current| current.clone()) };
         let upstream_secret = match selected_upstream.as_ref() {
@@ -1138,6 +1138,10 @@ async fn connect_upstream(
     cf_domains: Arc<RwLock<Vec<String>>>,
     settings: &crate::settings::DesktopSettings,
 ) -> Result<(ConnectedUpstream, String), String> {
+    // Reject inconsistent caller state rather than accidentally using a third-party relay.
+    if !settings.external_relay_allowed() && selected.is_some() {
+        return Err("Direct mode forbids selected external upstreams.".into());
+    }
     // A user-selected proxy is exclusive: do not silently route its session
     // directly if the selected external upstream is unavailable.
     if let Some(profile) = selected {
@@ -1184,7 +1188,7 @@ async fn connect_upstream(
         }
     }
 
-    if !settings.direct_only && settings.cloudflare_websocket_enabled {
+    if settings.external_relay_allowed() && settings.cloudflare_websocket_enabled {
         if let Some((socket, route)) = try_cloudflare().await {
             return Ok((ConnectedUpstream::WebSocket(socket), route));
         }

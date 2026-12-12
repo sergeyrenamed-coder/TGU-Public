@@ -132,7 +132,7 @@ class LocalProxyService : Service() {
                 cfProxyPriority = true,
                 poolSize = 2,
                 upstreamProfile = selectedUpstream,
-            ),
+            ).let { if (directOnly) it.directOnlyConfig() else it },
             connectivity = connectivity
         )
         engine.onStatusChange = { running ->

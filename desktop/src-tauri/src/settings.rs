@@ -48,6 +48,10 @@ impl Default for DesktopSettings {
 }
 
 impl DesktopSettings {
+    pub(crate) fn external_relay_allowed(&self) -> bool {
+        !self.direct_only
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(30..=180).contains(&self.check_interval_seconds) {
             return Err("Health-check interval must be between 30 and 180 seconds.".into());
@@ -141,6 +145,18 @@ mod tests {
         assert_eq!(settings.failure_threshold, 3);
         assert_eq!(settings.catalog_refresh_minutes, 5);
         assert!(settings.validate().is_ok());
+    }
+
+    #[test]
+    fn direct_mode_disallows_external_relay_and_migrates_old_settings() {
+        let mut settings = DesktopSettings::default();
+        assert!(settings.external_relay_allowed());
+        settings.direct_only = true;
+        assert!(!settings.external_relay_allowed());
+        let mut legacy = serde_json::to_value(DesktopSettings::default()).unwrap();
+        legacy.as_object_mut().unwrap().remove("direct_only");
+        let migrated: DesktopSettings = serde_json::from_value(legacy).unwrap();
+        assert!(!migrated.direct_only);
     }
 
     #[test]

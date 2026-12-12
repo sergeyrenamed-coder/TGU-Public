@@ -395,10 +395,10 @@ function App() {
   }
 
   async function connectThroughTgu(proxy: ProxySummary) {
-    if ((await invoke<DesktopSettings>("settings_load")).direct_only) { setNotice({ kind: "info", text: "Отключи Direct в настройках перед выбором upstream." }); return; }
     setConnecting(proxy.id);
     setEngineBusy(true);
     try {
+      if ((await invoke<DesktopSettings>("settings_load")).direct_only) { setNotice({ kind: "info", text: "Отключи Direct в настройках перед выбором upstream." }); return; }
       // Changing an upstream intentionally restarts the local listener. The
       // local MTProto address remains 127.0.0.1:1443 in Telegram.
       const current = await invoke<EngineStatus>("engine_status");
@@ -424,11 +424,11 @@ function App() {
   }
 
   async function startAutoRoute() {
-    if ((await invoke<DesktopSettings>("settings_load")).direct_only) { await startEngine(); return; }
     setEngineBusy(true);
     setAutoResult(null);
-    setNotice({ kind: "info", text: "Подбираю прокси по реальному ответу Telegram DC из текущей сети…" });
     try {
+      if ((await invoke<DesktopSettings>("settings_load")).direct_only) { await startEngine(); return; }
+      setNotice({ kind: "info", text: "Подбираю прокси по реальному ответу Telegram DC из текущей сети…" });
       const current = await invoke<EngineStatus>("engine_status");
       if (current.engine_ready) await invoke("engine_stop");
 

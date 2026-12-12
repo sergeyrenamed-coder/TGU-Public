@@ -34,6 +34,15 @@ data class ProxyConfig(
        
                                                                 
        
+    internal fun directOnlyConfig(): ProxyConfig = copy(
+        upstreamProfile = null,
+        cfProxyEnabled = false,
+        cfProxyFirst = false,
+        cfProxyPriority = false,
+        cfDomainRefreshEnabled = false,
+        dcRedirects = MtProtoConstants.DEFAULT_DC_REDIRECTS,
+    )
+
     fun secretBytes(): ByteArray {
         require(secret.matches(Regex("^[0-9a-fA-F]{32}$"))) {
             "Secret must contain exactly 32 hexadecimal characters"
