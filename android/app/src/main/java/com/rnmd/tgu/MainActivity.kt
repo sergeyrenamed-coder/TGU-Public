@@ -202,70 +202,31 @@ private fun TguTheme(content: @Composable () -> Unit) {
     )
 }
 
-private enum class TguPage {
-    HOME, CATALOG, DIAGNOSTICS, ACCOUNT, SETTINGS, AUTO_SELECT, PROXY_MANAGER, MONITORING
-}
+private enum class TguPage { HOME, DIAGNOSTICS, ACCOUNT, SETTINGS }
 
 @Composable
 private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
     var page by remember { mutableStateOf(if (openAccount) TguPage.ACCOUNT else TguPage.HOME) }
-    LaunchedEffect(openAccount) {
-        if (openAccount) page = TguPage.ACCOUNT
-    }
-    val selectedTab = when (page) {
-        TguPage.HOME, TguPage.AUTO_SELECT -> TguPage.HOME
-        TguPage.CATALOG -> TguPage.CATALOG
-        TguPage.DIAGNOSTICS -> TguPage.DIAGNOSTICS
-        else -> TguPage.ACCOUNT
-    }
-
+    LaunchedEffect(openAccount) { if (openAccount) page = TguPage.ACCOUNT }
     Column(Modifier.fillMaxSize().background(TguBackground)) {
         Box(Modifier.weight(1f)) {
             when (page) {
-                TguPage.HOME -> HomeScreen(
-                    onSettings = { page = TguPage.SETTINGS },
-                    onCatalog = { page = TguPage.CATALOG },
-                )
-                TguPage.CATALOG -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("Каталог proxy", "TGU PROXY DIRECTORY")
-                    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp)) {
-                        FreedomCheckerSection()
-                    }
-                }
+                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS })
                 TguPage.DIAGNOSTICS -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("Диагностика", "ПРОВЕРКА МАРШРУТА TELEGRAM")
+                    ScreenHeader("Диагностика", "")
                     DiagnosticsScreen()
                 }
                 TguPage.ACCOUNT -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("RNMD ID", "RNMDTEAM / IDENTITY")
+                    ScreenHeader("RNMD ID", "")
                     AccountScreen(onSettings = { page = TguPage.SETTINGS }, supabase = rnmdClient)
                 }
                 TguPage.SETTINGS -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("Настройки", "TGU / КОНФИГУРАЦИЯ")
-                    SettingsScreen(
-                        onDiagnostics = { page = TguPage.DIAGNOSTICS },
-                        onProxyManager = { page = TguPage.PROXY_MANAGER },
-                        onCatalog = { page = TguPage.CATALOG },
-                        onMonitoring = { page = TguPage.MONITORING },
-                    )
-                }
-                TguPage.PROXY_MANAGER -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("Мои proxy", "НАСТРОЙКИ / ПРОФИЛИ", onBack = { page = TguPage.SETTINGS })
-                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp)) {
-                        ProxyManagerSection()
-                    }
-                }
-                TguPage.MONITORING -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("Мониторинг", "НАСТРОЙКИ / АВТОСМЕНА", onBack = { page = TguPage.SETTINGS })
-                    MonitoringSettingsScreen()
-                }
-                TguPage.AUTO_SELECT -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("Автоподбор", "TGU / АВТОМАТИЧЕСКИЙ ВЫБОР", onBack = { page = TguPage.HOME })
-                    AutoSelectionScreen(onBack = { page = TguPage.HOME })
+                    ScreenHeader("Настройки", "", onBack = { page = TguPage.HOME })
+                    SettingsScreen(onDiagnostics = { page = TguPage.DIAGNOSTICS })
                 }
             }
         }
-        TguBottomBar(selected = selectedTab, onSelect = { page = it })
+        TguBottomBar(selected = page, onSelect = { page = it })
     }
 }
 
@@ -276,7 +237,7 @@ private fun TguBottomBar(selected: TguPage, onSelect: (TguPage) -> Unit) {
         BoxWithConstraints(
             Modifier.fillMaxWidth().height(76.dp).padding(horizontal = 8.dp)
         ) {
-            val itemWidth = maxWidth / 4
+            val itemWidth = maxWidth / 3
             val iconSize = when {
                 itemWidth < 78.dp -> 16.dp
                 itemWidth < 102.dp -> 18.dp
@@ -289,7 +250,6 @@ private fun TguBottomBar(selected: TguPage, onSelect: (TguPage) -> Unit) {
             }
             Row(Modifier.fillMaxSize(), verticalAlignment = Alignment.CenterVertically) {
                 TguBottomItem(Modifier.weight(1f), "power", "Главная", selected == TguPage.HOME, iconSize, labelSize) { onSelect(TguPage.HOME) }
-                TguBottomItem(Modifier.weight(1f), "catalog", "Каталог", selected == TguPage.CATALOG, iconSize, labelSize) { onSelect(TguPage.CATALOG) }
                 TguBottomItem(Modifier.weight(1f), "diagnostics", "Диагностика", selected == TguPage.DIAGNOSTICS, iconSize, labelSize) { onSelect(TguPage.DIAGNOSTICS) }
                 TguBottomItem(Modifier.weight(1f), "account", "Аккаунт", selected == TguPage.ACCOUNT, iconSize, labelSize) { onSelect(TguPage.ACCOUNT) }
             }
@@ -402,7 +362,7 @@ private fun ScreenHeader(
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
             Text(title, color = TguText, fontSize = 22.sp, fontWeight = FontWeight.Bold, lineHeight = 26.sp)
-            Text(subtitle, color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace, letterSpacing = 0.5.sp)
+            if (subtitle.isNotBlank()) Text(subtitle, color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace, letterSpacing = 0.5.sp)
         }
         if (onMore != null) {
             Box(
@@ -460,176 +420,46 @@ private fun TguPowerGlyph(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun HomeScreen(
-    onSettings: () -> Unit,
-    onCatalog: () -> Unit,
-) {
+private fun HomeScreen(onSettings: () -> Unit) {
     val context = LocalContext.current
     val engine by LocalProxyRuntime.state.collectAsState()
-    val monitor by ProxyMonitorRuntime.state.collectAsState()
-    val autoSelection by ProxyAutoSelectionRuntime.state.collectAsState()
-    var savedProfile by remember { mutableStateOf<ProxyProfile?>(null) }
-    val localSettings = remember(context) { LocalProxySettingsStore(context.applicationContext) }
-    var directOnly by remember { mutableStateOf(localSettings.directOnly()) }
-
     val running = engine.status == LocalProxyStatus.RUNNING
     val busy = engine.status == LocalProxyStatus.STARTING || engine.status == LocalProxyStatus.STOPPING
-
-    LaunchedEffect(monitor.activeProfileId, engine.status) {
-        savedProfile = withContext(Dispatchers.IO) {
-            runCatching {
-                UpstreamProxySettingsStore(context.applicationContext).selectedProfile()
-            }.getOrNull()
-        }
-    }
-
-    val activeName = monitor.activeName ?: savedProfile?.name
-    val activeType = monitor.activeType ?: savedProfile?.type?.name
-    val activeEndpoint = monitor.activeEndpoint ?: savedProfile?.let { it.host + ":" + it.port }
-
     fun toggleEngine() {
-        val action = if (running || busy) LocalProxyService.ACTION_STOP else LocalProxyService.ACTION_START
+        if (busy) return
+        val action = if (running) LocalProxyService.ACTION_STOP else LocalProxyService.ACTION_START
         val intent = Intent(context, LocalProxyService::class.java).setAction(action)
-        if (action == LocalProxyService.ACTION_START && Build.VERSION.SDK_INT >= 26) {
-            context.startForegroundService(intent)
-        } else {
-            context.startService(intent)
-        }
+        if (action == LocalProxyService.ACTION_START && Build.VERSION.SDK_INT >= 26) context.startForegroundService(intent)
+        else context.startService(intent)
     }
-
     Column(Modifier.fillMaxSize().padding(horizontal = 20.dp)) {
-        Row(
-            Modifier.fillMaxWidth().height(68.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(0.dp)) {
-                Text("TGU", color = TguText, fontSize = 27.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
-                Text("TELEGRAM UNLOCKER", color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace, letterSpacing = 0.4.sp)
-            }
-            Box(
-                Modifier.width(48.dp).height(48.dp).clickable(onClick = onSettings),
-                contentAlignment = Alignment.Center,
-            ) {
+        Row(Modifier.fillMaxWidth().height(68.dp), horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically) {
+            Text("TGU", color = TguText, fontSize = 27.sp, fontWeight = FontWeight.Bold, fontFamily = FontFamily.Monospace)
+            Box(Modifier.width(48.dp).height(48.dp).clickable(onClick = onSettings), contentAlignment = Alignment.Center) {
                 TguSlidersGlyph(TguMuted)
             }
         }
-
-        Column(
-            Modifier.weight(1f).fillMaxWidth().padding(top = 12.dp, bottom = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            ConnectionPowerControl(
-                status = engine.status,
-                detail = engine.detail,
-                onPowerClick = ::toggleEngine,
-            )
-
-                                                                        
+        Column(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally) {
+            ConnectionPowerControl(status = engine.status, detail = engine.detail, onPowerClick = ::toggleEngine)
+            if (engine.status == LocalProxyStatus.ERROR) {
+                Text(engine.detail, color = TguMuted, fontSize = 11.sp,
+                    textAlign = androidx.compose.ui.text.style.TextAlign.Center)
+            }
             OutlinedButton(
                 onClick = {
                     try {
-                        val uri = LocalProxySettingsStore(context.applicationContext).telegramProxyUri()
-                        context.startActivity(Intent(Intent.ACTION_VIEW, uri))
+                        context.startActivity(Intent(Intent.ACTION_VIEW, LocalProxySettingsStore(context.applicationContext).telegramProxyUri()))
                     } catch (e: Exception) {
-                        Toast.makeText(
-                            context,
-                            "Не удалось открыть Telegram: " + e.javaClass.simpleName,
-                            Toast.LENGTH_LONG,
-                        ).show()
+                        Toast.makeText(context, "Не удалось открыть Telegram", Toast.LENGTH_LONG).show()
                     }
                 },
                 modifier = Modifier.fillMaxWidth().height(52.dp),
-                enabled = running,
-                shape = RoundedCornerShape(12.dp),
+                enabled = running, shape = RoundedCornerShape(12.dp),
                 border = BorderStroke(1.dp, TguStroke),
-                colors = ButtonDefaults.outlinedButtonColors(
-                    containerColor = TguPanel,
-                    contentColor = TguText,
-                    disabledContentColor = TguMuted,
-                    disabledContainerColor = TguPanel,
-                ),
-            ) {
-                Text("ПРИМЕНИТЬ PROXY В TELEGRAM", fontSize = 13.sp, fontWeight = FontWeight.Normal)
-            }
-
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(14.dp),
-                colors = CardDefaults.cardColors(containerColor = TguPanel),
-                border = BorderStroke(1.dp, TguStroke),
-            ) {
-                Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(9.dp)) {
-                    Row(
-                        Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(if (directOnly) "DIRECT · EXPERIMENTAL" else "ВЫБРАННЫЙ UPSTREAM", color = TguMuted, fontSize = 10.sp, fontFamily = FontFamily.Monospace)
-                        if (!directOnly) Text("Сменить →", modifier = Modifier.clickable(onClick = onCatalog),
-                            color = TguText, fontSize = 11.sp)
-                    }
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Только прямое подключение", color = TguText, fontSize = 12.sp)
-                        Switch(checked = directOnly, enabled = !running && !busy, onCheckedChange = {
-                            runCatching { localSettings.setDirectOnly(it) }.onSuccess { _ -> directOnly = it }
-                                .onFailure { Toast.makeText(context, "Не удалось сохранить режим", Toast.LENGTH_SHORT).show() }
-                        })
-                    }
-                    Text(
-                        if (directOnly) "Telegram WSS / TCP · без upstream" else activeEndpoint ?: activeName ?: "Upstream не выбран",
-                        color = TguText,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text(
-                            if (directOnly) "Режим без внешнего прокси"
-                            else if (activeType != null) "$activeType · на этом телефоне"
-                            else "Ожидает автоматического выбора",
-                            color = TguMuted,
-                            fontSize = 11.sp,
-                        )
-                        Text(if (directOnly) "— мс" else monitor.latencyMs?.let { "$it мс" } ?: "— мс",
-                            color = TguText, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Локальный сервис", color = TguMuted, fontSize = 11.sp)
-                        Text(
-                            when {
-                                running -> "Запущен"
-                                engine.status == LocalProxyStatus.STARTING -> "Запускается"
-                                engine.status == LocalProxyStatus.STOPPING -> "Останавливается"
-                                engine.status == LocalProxyStatus.ERROR -> "Ошибка"
-                                else -> "Остановлен"
-                            },
-                            color = if (running) TguText else TguMuted,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    if (!directOnly) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                        Text("Смен upstream за сессию", color = TguMuted, fontSize = 11.sp)
-                        Text(monitor.switchCount.toString(), color = TguText,
-                            fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-                    }
-                    if (!directOnly && autoSelection.isRunning) {
-                        Text(autoSelection.phase + " · " + autoSelection.completed + "/" + autoSelection.total,
-                            color = TguMuted, fontSize = 9.sp, lineHeight = 14.sp)
-                    } else if (!directOnly && monitor.status.isNotBlank()) {
-                        Text(monitor.status, color = TguMuted, fontSize = 9.sp, lineHeight = 14.sp)
-                    }
-                }
-            }
-
-            Spacer(Modifier.weight(1f))
-            Row(
-                Modifier.fillMaxWidth().padding(bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Text("➤", color = TguMuted, fontSize = 14.sp)
-                Text("Telegram: статус не подтверждён", color = TguMuted, fontSize = 11.sp)
-            }
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = TguText, disabledContentColor = TguMuted),
+            ) { Text("Применить в Telegram", fontSize = 13.sp) }
         }
     }
 }
@@ -645,7 +475,7 @@ private fun ConnectionPowerControl(
     val stopping = status == LocalProxyStatus.STOPPING
     val canToggle = !starting && !stopping
     val hint = when {
-        running -> "Подключено"
+        running -> "TGU включён"
         starting -> "Подключение..."
         stopping -> "Остановка..."
         status == LocalProxyStatus.ERROR -> "Не удалось подключиться. Повторить"
@@ -1259,96 +1089,12 @@ private fun AutoStepRow(number: String, title: String, subtitle: String) {
 }
 
 @Composable
-private fun SettingsScreen(
-    onDiagnostics: () -> Unit,
-    onProxyManager: () -> Unit,
-    onCatalog: () -> Unit,
-    onMonitoring: () -> Unit,
-) {
-    val context = LocalContext.current
-    val communityFeedback = remember(context) { TguCommunityFeedbackClient(context.applicationContext) }
-    var feedbackEnabled by remember { mutableStateOf(communityFeedback.isEnabled()) }
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-            .padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = TguPanel),
-            border = BorderStroke(1.dp, TguStroke),
-            shape = RoundedCornerShape(14.dp),
-        ) {
-            Column(Modifier.padding(horizontal = 15.dp, vertical = 5.dp)) {
-                SettingsOptionRow("Мониторинг и автосмена", "Интервал, порог сбоев, сервис", "↻", onMonitoring)
-                Box(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
-                SettingsOptionRow("Каталог proxy", "Источники и обновление", "▤", onCatalog)
-                Box(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
-                SettingsOptionRow("Менеджер proxy", "Сохранённые профили", "◇", onProxyManager)
-                Box(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
-                SettingsOptionRow("Диагностика", "Проверка пути до Telegram DC", "⌁", onDiagnostics)
-                Box(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
-                SettingsOptionRow("О приложении", "TGU 0.9.6 · RNMDTEAM", "ⓘ", null)
-            }
-        }
-
-        if (communityFeedback.isConfigured()) {
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                colors = CardDefaults.cardColors(containerColor = TguPanel),
-                border = BorderStroke(1.dp, TguStroke),
-                shape = RoundedCornerShape(14.dp),
-            ) {
-                Row(
-                    Modifier.fillMaxWidth().padding(horizontal = 15.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
-                ) {
-                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("Помогать улучшать каталог", color = TguText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                        Text(
-                            "Отправлять анонимные результаты сканирования, чтобы ускорять подбор другим пользователям. Без IP и данных Telegram.",
-                            color = TguMuted, fontSize = 9.sp, lineHeight = 14.sp,
-                        )
-                    }
-                    Switch(
-                        checked = feedbackEnabled,
-                        onCheckedChange = {
-                            feedbackEnabled = it
-                            communityFeedback.setEnabled(it)
-                        },
-                    )
-                }
-            }
-        } else {
-            Text(
-                "TGU Community Network: адрес RNMDSTORE API пока не настроен в сборке.",
-                color = TguMuted, fontSize = 9.sp, lineHeight = 14.sp,
-            )
-        }
-
-        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-            Text("КАТАЛОГ TGU PROXY DIRECTORY", color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace)
-            Text(
-                "Сбор, дедупликация и нормализация публичных источников в единый JSON. Обновление примерно каждые 15 минут; при сбое используется кэш.",
-                color = TguMuted,
-                fontSize = 10.sp,
-                lineHeight = 15.sp,
-            )
-        }
-
-        Row(
-            Modifier.fillMaxWidth().padding(top = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                Text("TGU · Telegram Unlocker", color = TguMuted, fontSize = 10.sp)
-                Text("RNMDTEAM / ANDROID", color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace)
-            }
-            Text("0.9.6", color = TguText, fontSize = 11.sp, fontFamily = FontFamily.Monospace)
-        }
+private fun SettingsScreen(onDiagnostics: () -> Unit) {
+    Column(Modifier.fillMaxSize().padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        SettingsOptionRow("Диагностика", "Проверка соединения", "⌁", onDiagnostics)
+        Box(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
+        SettingsOptionRow("О приложении", "TGU ${BuildConfig.VERSION_NAME} · RNMDTEAM", "ⓘ", null)
     }
 }
 
@@ -1379,112 +1125,40 @@ private fun SettingsOptionRow(
 private fun DiagnosticsScreen() {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var profile by remember { mutableStateOf<ProxyProfile?>(null) }
-    var result by remember { mutableStateOf<com.rnmd.tgu.proxy.ProxyTestResult?>(null) }
-    var checkedAt by remember { mutableStateOf<Long?>(null) }
+    var report by remember { mutableStateOf<NetworkReport?>(null) }
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
-    val probeResult = result
-    val selectedTypeLabel = profile?.type?.name ?: "НЕ ВЫБРАН"
-
-    LaunchedEffect(Unit) {
-        profile = withContext(Dispatchers.IO) {
-            runCatching { UpstreamProxySettingsStore(context.applicationContext).selectedProfile() }.getOrNull()
-        }
-    }
-
-    Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
-    ) {
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = TguPanel),
-            border = BorderStroke(1.dp, TguStroke),
-            shape = RoundedCornerShape(14.dp),
-        ) {
-            Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("МАРШРУТ  ·  НЕ VPN", color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace)
-                Text("Wi-Fi  →  Upstream  →  Telegram DC", color = TguText, fontSize = 12.sp)
-                Text("Проверяем выбранный прокси напрямую, а не весь трафик устройства.", color = TguMuted, fontSize = 10.sp, lineHeight = 15.sp)
+    val engine by LocalProxyRuntime.state.collectAsState()
+    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Telegram → TGU → Telegram DC", color = TguText, fontSize = 13.sp)
+        DiagnosticMetricRow("Локальный сервис", engine.status.name)
+        Button(onClick = {
+            loading = true
+            error = null
+            scope.launch {
+                try { report = withContext(Dispatchers.IO) { NetworkDiagnostics(context).inspect() } }
+                catch (e: kotlinx.coroutines.CancellationException) { throw e }
+                catch (e: Exception) { error = e.javaClass.simpleName }
+                finally { loading = false }
             }
+        }, enabled = !loading, modifier = Modifier.fillMaxWidth().height(52.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = TguText, contentColor = TguBackground)) {
+            Text(if (loading) "Проверка…" else "Проверить сеть")
         }
-        Text("ВЫБРАННЫЙ PROXY / $selectedTypeLabel", color = TguMuted, fontSize = 8.sp, fontFamily = FontFamily.Monospace)
-        Text(profile?.let { "${it.host}:${it.port}" } ?: "Upstream не выбран", color = TguText, fontSize = 14.sp, fontFamily = FontFamily.Monospace)
-        Card(
-            modifier = Modifier.fillMaxWidth(),
-            colors = CardDefaults.cardColors(containerColor = TguPanel),
-            border = BorderStroke(1.dp, TguStroke),
-            shape = RoundedCornerShape(14.dp),
-        ) {
-            Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                DiagnosticRouteRow("TCP-соединение", probeResult?.success, if (probeResult == null) "Ожидает проверки" else if (probeResult.success) "Установлено" else "Не пройдено")
-                DiagnosticRouteRow(
-                    "MTProto obfuscated2 handshake",
-                    if (profile?.type?.name == "MTPROTO") probeResult?.success else null,
-                    when {
-                        profile == null -> "Ожидает выбора upstream"
-                        profile?.type?.name != "MTPROTO" -> "Не применяется · выбран SOCKS5"
-                        probeResult == null -> "Ожидает проверки"
-                        probeResult.success -> "Рукопожатие подтверждено Telegram DC"
-                        else -> "Проверка не пройдена"
-                    },
-                )
-                DiagnosticRouteRow("Ответ Telegram DC", probeResult?.success, when {
-                    probeResult == null -> "Ожидает проверки"
-                    probeResult.success -> "Получен и проверен"
-                    else -> "Ответ не подтверждён"
-                })
-                DiagnosticRouteRow(
-                    "SOCKS5 CONNECT → Telegram DC",
-                    if (profile?.type?.name == "SOCKS5") probeResult?.success else null,
-                    when {
-                        profile == null -> "Ожидает выбора upstream"
-                        profile?.type?.name != "SOCKS5" -> "Не применяется · выбран MTProto"
-                        probeResult == null -> "Ожидает проверки"
-                        probeResult.success -> "Туннель до Telegram DC открыт"
-                        else -> "CONNECT не пройден"
-                    },
-                )
-                Spacer(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
-                DiagnosticMetricRow("Результат на этом телефоне", probeResult?.let { if (it.success) "${it.elapsedMs} мс" else "Ошибка" } ?: "Не измерен")
-                DiagnosticMetricRow(
-                    "Последняя проверка",
-                    checkedAt?.let { java.text.SimpleDateFormat("dd.MM · HH:mm", java.util.Locale.getDefault()).format(java.util.Date(it)) } ?: "—",
-                )
+        error?.let { Text(it, color = TguRed, fontSize = 12.sp) }
+        report?.let { snapshot ->
+            DiagnosticMetricRow("Сеть", snapshot.transport)
+            DiagnosticMetricRow("Telegram TLS", "${snapshot.telegramTlsReachableCount}/${snapshot.telegramChecks.size}")
+            DiagnosticMetricRow("Telegram DC TCP", "${snapshot.dcChecks.count { it.reachable }}/${snapshot.dcChecks.size}")
+            snapshot.checks.forEach { check ->
+                DiagnosticEndpointCard(check.host, check.tcp443Reachable, check.tlsHandshakeSucceeded, check.detail)
             }
+            snapshot.dcChecks.forEach { check ->
+                DiagnosticRouteRow("${check.dcLabel} · ${check.address}:${check.port}", check.reachable, "${check.elapsedMs} мс · ${check.detail}")
+            }
+            Text("Доступность TCP/TLS не подтверждает вход в Telegram.", color = TguMuted, fontSize = 10.sp)
         }
-        if (error != null) InfoCard("Проверка не выполнена", error.orEmpty())
-        probeResult?.let {
-            InfoCard(
-                if (it.success) "Путь до Telegram DC проверен" else "Доступность Telegram не подтверждена",
-                it.detail,
-            )
-        }
-        Button(
-            onClick = {
-                val selected = profile ?: return@Button
-                if (!loading) {
-                    loading = true
-                    error = null
-                    scope.launch {
-                        try {
-                            result = withContext(Dispatchers.IO) { com.rnmd.tgu.proxy.ProxyDiagnostics.check(selected) }
-                            checkedAt = System.currentTimeMillis()
-                        } catch (exception: Exception) {
-                            error = "${exception.javaClass.simpleName}: ${exception.message.orEmpty()}"
-                        } finally {
-                            loading = false
-                        }
-                    }
-                }
-            },
-            enabled = !loading && profile != null,
-            modifier = Modifier.fillMaxWidth().height(52.dp),
-            shape = RoundedCornerShape(12.dp),
-            colors = ButtonDefaults.buttonColors(containerColor = TguText, contentColor = TguBackground),
-        ) { Text(if (loading) "ПРОВЕРКА…" else "ПРОВЕРИТЬ НА ЭТОМ ТЕЛЕФОНЕ", fontSize = 10.sp) }
-        if (profile == null) Text("Сначала выберите upstream в каталоге или менеджере proxy.", color = TguMuted, fontSize = 10.sp)
     }
 }
 

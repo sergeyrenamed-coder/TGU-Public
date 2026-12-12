@@ -53,7 +53,7 @@ class TguUiLayoutScreenshotTest {
         composeRule.waitForIdle()
         assertBottomNavigationCenters()
         assertNoDemoData()
-        composeRule.onNodeWithText("ПРИМЕНИТЬ PROXY В TELEGRAM").assertExists()
+        composeRule.onNodeWithText("Применить в Telegram").assertExists()
         composeRule.onNodeWithText("Нажмите для включения").assertExists()
         composeRule.onNodeWithText("Нажмите ⏻ для включения").assertDoesNotExist()
         captureScreenshot("01-home")
@@ -62,28 +62,23 @@ class TguUiLayoutScreenshotTest {
             LocalProxyRuntime.publish(LocalProxyStatus.RUNNING, "Test-only running state")
         }
         composeRule.waitForIdle()
-        composeRule.onNodeWithText("Подключено").assertExists()
-        composeRule.onNodeWithText("Локальный сервис").assertExists()
-        composeRule.onNodeWithText("Запущен").assertExists()
+        composeRule.onNodeWithText("TGU включён").assertExists()
         captureScreenshot("01-home-service-on")
         composeRule.runOnIdle {
             LocalProxyRuntime.publish(LocalProxyStatus.STOPPED, "Test-only stopped state")
         }
         composeRule.waitForIdle()
 
-        clickBottomItem("Каталог")
-        assertNoDemoData()
-        composeRule.onNodeWithText("ПРИМЕНИТЬ PROXY В TELEGRAM").assertDoesNotExist()
-        captureScreenshot("02-catalog")
+        composeRule.onNodeWithText("Каталог").assertDoesNotExist()
 
         clickBottomItem("Диагностика")
         assertNoDemoData()
-        composeRule.onNodeWithText("ПРИМЕНИТЬ PROXY В TELEGRAM").assertDoesNotExist()
+        composeRule.onNodeWithText("Применить в Telegram").assertDoesNotExist()
         captureScreenshot("03-diagnostics")
 
         clickBottomItem("Аккаунт")
         assertNoDemoData()
-        composeRule.onNodeWithText("ПРИМЕНИТЬ PROXY В TELEGRAM").assertDoesNotExist()
+        composeRule.onNodeWithText("Применить в Telegram").assertDoesNotExist()
         composeRule.waitUntil(10_000) {
             composeRule.onAllNodesWithText(
                 "Единая учётная запись экосистемы RNMDTEAM",
@@ -98,43 +93,10 @@ class TguUiLayoutScreenshotTest {
         composeRule.waitForIdle()
         captureScreenshot("05-settings")
 
-        composeRule.onNode(hasText("Мониторинг и автосмена", substring = true) and hasClickAction()).performClick()
-        composeRule.waitForIdle()
-        captureScreenshot("06-monitoring")
-        composeRule.onNodeWithText("‹").performClick()
-        composeRule.waitForIdle()
-
-        val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val testProfileId = "tgu-ui-screenshot-profile"
-        val profileStore = ProxyProfileStore(context)
-        profileStore.upsert(
-            ProxyProfile(
-                id = testProfileId,
-                name = "UI preview SOCKS5",
-                type = ProxyType.SOCKS5,
-                host = "127.0.0.1",
-                port = 1080,
-            )
-        )
-
-        composeRule.onNode(hasText("Менеджер proxy", substring = true) and hasClickAction()).performClick()
-        composeRule.waitUntil(10_000) {
-            composeRule.onAllNodesWithText("UI preview SOCKS5").fetchSemanticsNodes().isNotEmpty()
-        }
-        captureScreenshot("07-proxy-manager")
-
-        composeRule.onNode(hasText("ИЗМЕНИТЬ", substring = true) and hasClickAction()).performClick()
-        composeRule.waitForIdle()
-        composeRule.onNodeWithText("Редактировать proxy").assertExists()
-        captureScreenshot("08-profile-editor")
-
-        composeRule.onNodeWithText("ОТМЕНА").performClick()
-        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Мониторинг и автосмена").assertDoesNotExist()
+        composeRule.onNodeWithText("Менеджер proxy").assertDoesNotExist()
         clickBottomItem("Главная")
-        composeRule.onNodeWithText("ПРИМЕНИТЬ PROXY В TELEGRAM").assertExists()
-        captureScreenshot("09-home-live-empty-state")
-
-        profileStore.delete(testProfileId)
+        composeRule.onNodeWithText("Применить в Telegram").assertExists()
     }
 
     private fun assertNoDemoData() {
@@ -152,8 +114,8 @@ class TguUiLayoutScreenshotTest {
 
     private fun assertBottomNavigationCenters() {
         val rootWidth = composeRule.onRoot().fetchSemanticsNode().boundsInRoot.width
-        val labels = listOf("Главная", "Каталог", "Диагностика", "Аккаунт")
-        val expectedFractions = listOf(0.125f, 0.375f, 0.625f, 0.875f)
+        val labels = listOf("Главная", "Диагностика", "Аккаунт")
+        val expectedFractions = listOf(1f / 6f, 0.5f, 5f / 6f)
 
         labels.forEachIndexed { index, label ->
             val bounds = composeRule.onNodeWithText(label, useUnmergedTree = true)
