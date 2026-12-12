@@ -34,7 +34,7 @@ class TelegramHandoffInstrumentationTest {
     fun telegramReceivesProxyUriOnlyAfterExplicitApplyButtonTap() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val applyButton = composeRule.onNodeWithText("ПРИМЕНИТЬ PROXY В TELEGRAM")
+        val applyButton = composeRule.onNodeWithText("Применить в Telegram")
 
         composeRule.runOnIdle {
             LocalProxyRuntime.publish(LocalProxyStatus.STOPPED, "Test-only stopped state")
@@ -50,31 +50,21 @@ class TelegramHandoffInstrumentationTest {
             applyButton.assertIsNotEnabled()
 
                                                                  
-            composeRule.onNode(hasText("Каталог") and hasClickAction()).performClick()
-            composeRule.waitForIdle()
-            composeRule.onNode(hasText("Главная") and hasClickAction()).performClick()
-            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Каталог").assertDoesNotExist()
             assertTrue(Intents.getIntents().none { it.action == Intent.ACTION_VIEW })
 
-                                                                                       
             composeRule.onNode(hasText("Диагностика") and hasClickAction()).performClick()
             composeRule.waitForIdle()
             composeRule.onNode(hasText("Аккаунт") and hasClickAction()).performClick()
             composeRule.waitForIdle()
             composeRule.onNodeWithText("Настройки приложения").performClick()
             composeRule.waitForIdle()
-            composeRule.onNode(hasText("Менеджер proxy", substring = true) and hasClickAction()).performClick()
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("‹").performClick()
-            composeRule.waitForIdle()
-            composeRule.onNode(hasText("Мониторинг и автосмена", substring = true) and hasClickAction()).performClick()
-            composeRule.waitForIdle()
-            composeRule.onNodeWithText("‹").performClick()
-            composeRule.waitForIdle()
+            composeRule.onNodeWithText("Менеджер proxy").assertDoesNotExist()
+            composeRule.onNodeWithText("Мониторинг и автосмена").assertDoesNotExist()
             composeRule.onNode(hasText("Главная") and hasClickAction()).performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Catalog, diagnostics, account, settings, profiles and monitoring must not open Telegram.",
+                "Diagnostics, account and settings must not open Telegram.",
                 Intents.getIntents().none { it.action == Intent.ACTION_VIEW },
             )
 
