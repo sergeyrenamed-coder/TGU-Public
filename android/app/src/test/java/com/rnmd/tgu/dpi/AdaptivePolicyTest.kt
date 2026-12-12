@@ -38,6 +38,26 @@ class AdaptivePolicyTest {
         p.success(next)
         assertEquals(104, p.choose("rr3.googlevideo.com")!!.mode)
     }
+    @Test fun mediaTlsCanBeInitialPreferenceWithoutConfirmation() {
+        val p = AdaptivePolicy(initialMediaMode = 106)
+        assertEquals(106, p.choose("rr1.googlevideo.com")!!.mode)
+        assertEquals(104, p.choose("discord.com")!!.mode)
+        assertFalse(p.summary().contains("✓"))
+    }
+    @Test fun provisionalProbeHintDoesNotPersistAndAllowsEightTrials() {
+        val saved = mutableMapOf<String, Int>()
+        val p = AdaptivePolicy(persist = { g, m -> saved[g] = m })
+        assertTrue(p.preferMediaFromProbe(106))
+        repeat(8) { assertEquals(106, p.choose("rr1.googlevideo.com")!!.mode) }
+        assertTrue(saved.isEmpty())
+        assertNotEquals(106, p.choose("rr1.googlevideo.com")!!.mode)
+    }
+    @Test fun confirmedMediaWinnerIsNotOverriddenByTlsOnlyProbe() {
+        val p = AdaptivePolicy()
+        p.success(p.choose("rr1.googlevideo.com")!!)
+        assertFalse(p.preferMediaFromProbe(106))
+        assertEquals(104, p.choose("rr2.googlevideo.com")!!.mode)
+    }
     @Test fun rotatesAfterTwoFailuresAndRestoresSavedMode() {
         val p = AdaptivePolicy(restore = { if (it == "discord") 103 else null })
         val t = p.choose("discord.com")!!

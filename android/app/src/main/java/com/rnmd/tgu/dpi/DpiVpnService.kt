@@ -115,6 +115,7 @@ class DpiVpnService : VpnService() {
                     .digest(signature.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }.take(24)
                 val prefs = getSharedPreferences("dpi_adaptive_v1", MODE_PRIVATE)
                 AdaptivePolicy(
+                    initialMediaMode = 106,
                     restore = { group ->
                         val k = "$key:$group"
                         if (System.currentTimeMillis() - prefs.getLong("$k:time", 0) in 0..86_400_000L)

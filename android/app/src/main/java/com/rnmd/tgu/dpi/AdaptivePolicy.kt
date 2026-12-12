@@ -4,12 +4,14 @@ package com.rnmd.tgu.dpi
 internal class AdaptivePolicy(
     private val restore: (String) -> Int? = { null },
     private val persist: (String, Int) -> Unit = { _, _ -> },
-    private val forget: (String) -> Unit = {}
+    private val forget: (String) -> Unit = {},
+    private val initialMediaMode: Int? = null
 ) {
     data class Trial(val group: String, val mode: Int, val generation: Long, val threshold: Long)
     private data class State(
         val modes: List<Int>, var index: Int, var generation: Long = 0,
-        var failures: Int = 0, var trials: Int = 0, var confirmed: Boolean = false
+        var failures: Int = 0, var trials: Int = 0, var confirmed: Boolean = false,
+        var hinted: Boolean = false
     )
     private val states = linkedMapOf<String, State>()
     private fun group(host: String?): String? {
@@ -25,8 +27,12 @@ internal class AdaptivePolicy(
         }
     }
     private fun create(group: String): State {
-        val modes = if (group == "media") listOf(104, 105, 106, 102, 103, 101, 0)
-                    else listOf(104, 102, 103, 101, 0)
+        val mediaModes = listOf(104, 105, 106, 102, 103, 101, 0)
+        val modes = if (group == "media") {
+            if (initialMediaMode != null && initialMediaMode in mediaModes)
+                listOf(initialMediaMode) + mediaModes.filter { it != initialMediaMode }
+            else mediaModes
+        } else listOf(104, 102, 103, 101, 0)
         val remembered = restore(group)
         val idx = modes.indexOf(remembered).coerceAtLeast(0)
         return State(modes, idx, confirmed = remembered != null && remembered in modes)
@@ -37,15 +43,27 @@ internal class AdaptivePolicy(
         s.failures = 0
         s.trials = 0
         s.confirmed = false
+        s.hinted = false
         forget(group)
     }
     @Synchronized fun choose(host: String?): Trial? {
         val group = group(host) ?: return null
         val s = states.getOrPut(group) { create(group) }
         // Explore media in small batches until substantial downstream bytes are observed.
-        if (group == "media" && !s.confirmed && s.trials >= 3) advance(group, s)
+        if (group == "media" && !s.confirmed && s.trials >= if (s.hinted) 8 else 3) advance(group, s)
         s.trials++
         return Trial(group, s.modes[s.index], s.generation, if (group == "media") 262144L else 8192L)
+    }
+    // TLS-only evidence is provisional: do not persist or mark a video transfer as confirmed.
+    @Synchronized fun preferMediaFromProbe(mode: Int): Boolean {
+        val s = states.getOrPut("media") { create("media") }
+        if (s.confirmed || mode !in s.modes) return false
+        s.index = s.modes.indexOf(mode)
+        s.generation++
+        s.failures = 0
+        s.trials = 0
+        s.hinted = true
+        return true
     }
     @Synchronized fun success(t: Trial) {
         val s = states[t.group] ?: return
@@ -67,13 +85,13 @@ internal class AdaptivePolicy(
         val s = states[t.group] ?: return
         if (s.generation != t.generation || s.modes[s.index] != t.mode) return
         s.failures++
-        if (s.failures >= 2) advance(t.group, s)
+        if (s.failures >= if (s.hinted) 4 else 2) advance(t.group, s)
     }
     @Synchronized fun summary(): String = if (states.isEmpty()) "ожидание TLS" else states.entries.joinToString(" | ") { (g, s) ->
         val mode = when (s.modes[s.index]) {
             104 -> "Combined"; 105 -> "Media TCP"; 106 -> "Media TLS"
             102 -> "TCP SNI"; 103 -> "TLS SNI"; 101 -> "TCP 1"; else -> "Control"
         }
-        "$g: $mode" + if (s.confirmed) " ✓" else " (~${s.trials})"
+        "$g: $mode" + if (s.confirmed) " ✓" else if (s.hinted) " TLS hint (~${s.trials})" else " (~${s.trials})"
     }
 }

@@ -183,12 +183,23 @@ internal class LocalDpiSocks(
         if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
         workers.execute {
             val results = linkedMapOf<String, String>()
-            val modes = listOf("Direct" to null, "Combined" to 104, "Media TCP" to 105,
-                "Media TLS" to 106, "TCP SNI" to 102, "TLS SNI" to 103, "TCP 1" to 101)
+            val modes = listOf("Media TLS" to 106, "Direct" to null, "Combined" to 104,
+                "Media TCP" to 105, "TCP SNI" to 102, "TLS SNI" to 103, "TCP 1" to 101)
+            var hintApplied = false
             for ((label, mode) in modes) {
                 if (closed) break
                 mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: проверка…")
-                results[label] = probeHttp(host, address, mode, true)
+                val first = probeHttp(host, address, mode, true)
+                results[label] = first
+                if (!closed && !hintApplied && adaptive != null && mode != null && first.startsWith("TLS OK")) {
+                    mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: повторная проверка…")
+                    val second = probeHttp(host, address, mode, true)
+                    results[label] = "$first / $second"
+                    if (!closed && second.startsWith("TLS OK")) {
+                        hintApplied = adaptive.preferMediaFromProbe(mode)
+                        if (hintApplied) results[label] = "$first / $second · временный приоритет"
+                    }
+                }
                 mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
             }
         }
