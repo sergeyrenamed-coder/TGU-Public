@@ -48,7 +48,8 @@ class DpiVpnService : VpnService() {
                     "Media ≥256 KiB: ${socks.mediaStrong.get()} · короткие: ${socks.mediaShort.get()} · зависания: ${socks.mediaStalls.get()} · TLS без SNI: ${socks.tlsUnknown.get()}\n" +
                     "UDP/443: ↑${socks.udp443Up.get()} B ↓${socks.udp443Down.get()} B\n" +
                     "QUIC отброшено: ${socks.quicDropped.get()} · SOCKS ошибки: ${socks.protocolErrors.get()} · UDP ошибки: ${socks.udpErrors.get()}\n" +
-                    "Последняя ошибка: ${socks.lastError.get()}\nHTTPS: напрямую / через SOCKS\n${socks.probe.get()}"
+                    "Последняя ошибка: ${socks.lastError.get()}\nHTTPS: напрямую / через SOCKS (фикс. профиль)\n${socks.probe.get()}\n" +
+                    "GoogleVideo: TLS тест на одном IP\n${socks.mediaProbe.get()}"
             ))
             handler.postDelayed(this, 1000)
         }

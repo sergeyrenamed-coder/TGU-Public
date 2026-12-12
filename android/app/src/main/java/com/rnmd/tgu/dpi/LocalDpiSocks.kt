@@ -54,6 +54,9 @@ internal class LocalDpiSocks(
     val udpErrors = AtomicLong()
     val lastError = AtomicReference("—")
     val probe = AtomicReference("Ожидание контрольной проверки")
+    val mediaProbe = AtomicReference("Ожидание первого GoogleVideo ClientHello")
+    private val probeModes = ConcurrentHashMap<Int, Int>()
+    private val mediaProbeStarted = java.util.concurrent.atomic.AtomicBoolean(false)
 
     private fun recordError(stage: String, e: Exception) {
         if (closed) return
@@ -94,67 +97,99 @@ internal class LocalDpiSocks(
         } catch (e: Exception) { release(socket); throw e }
     }
 
+    private fun probeHttp(host: String, address: InetAddress, mode: Int?, tlsOnly: Boolean): String {
+        var raw: Socket? = null
+        var probePort: Int? = null
+        var stage = "TCP"
+        try {
+            raw = if (mode != null) track(Socket()) else protectedTcp()
+            raw.soTimeout = 6500
+            if (mode != null) {
+                raw.bind(InetSocketAddress(loop, 0))
+                probePort = raw.localPort
+                probeModes[probePort] = mode
+                raw.connect(InetSocketAddress(loop, port), 3000)
+                val input = DataInputStream(raw.getInputStream())
+                val output = DataOutputStream(raw.getOutputStream())
+                output.write(byteArrayOf(5, 1, 2)); output.flush()
+                check(input.readUnsignedByte() == 5 && input.readUnsignedByte() == 2)
+                val u = user.toByteArray(); val p = password.toByteArray()
+                output.writeByte(1); output.writeByte(u.size); output.write(u)
+                output.writeByte(p.size); output.write(p); output.flush()
+                check(input.readUnsignedByte() == 1 && input.readUnsignedByte() == 0)
+                val ip = address.address
+                output.write(byteArrayOf(5, 1, 0, if (ip.size == 4) 1 else 4))
+                output.write(ip); output.writeShort(443); output.flush()
+                check(input.readUnsignedByte() == 5)
+                check(input.readUnsignedByte() == 0) { "SOCKS connect failed" }
+                input.readUnsignedByte()
+                when (input.readUnsignedByte()) {
+                    1 -> input.bytes(4)
+                    4 -> input.bytes(16)
+                    3 -> input.bytes(input.readUnsignedByte())
+                    else -> error("SOCKS reply")
+                }
+                input.readUnsignedShort()
+            } else raw.connect(InetSocketAddress(address, 443), 6500)
+            stage = "TLS"
+            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            val tls = factory.createSocket(raw, host, 443, true) as javax.net.ssl.SSLSocket
+            tls.use {
+                val params = it.sslParameters
+                params.endpointIdentificationAlgorithm = "HTTPS"
+                it.sslParameters = params
+                val started = System.nanoTime()
+                it.startHandshake()
+                if (tlsOnly) return "TLS OK ${(System.nanoTime() - started) / 1_000_000} ms"
+                stage = "HTTP"
+                it.outputStream.write("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
+                it.outputStream.flush()
+                val line = it.inputStream.bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
+                return if (line.startsWith("HTTP/")) line.split(" ").take(2).joinToString(" ") else "нет HTTP"
+            }
+        } catch (e: Exception) { return "$stage: ${e.javaClass.simpleName}" }
+        finally {
+            probePort?.let { probeModes.remove(it) }
+            raw?.let { release(it) }
+        }
+    }
+
     fun runProbe() {
         workers.execute {
-            fun probeHttp(host: String, split: Boolean): String {
-                var raw: Socket? = null
-                var stage = "DNS/TCP"
-                try {
-                    raw = if (split) track(Socket()) else protectedTcp()
-                    raw.soTimeout = 8000
-                    if (split) {
-                        raw.connect(InetSocketAddress(loop, port), 3000)
-                        val input = DataInputStream(raw.getInputStream())
-                        val output = DataOutputStream(raw.getOutputStream())
-                        output.write(byteArrayOf(5, 1, 2)); output.flush()
-                        check(input.readUnsignedByte() == 5 && input.readUnsignedByte() == 2)
-                        val u = user.toByteArray(); val p = password.toByteArray()
-                        output.writeByte(1); output.writeByte(u.size); output.write(u)
-                        output.writeByte(p.size); output.write(p); output.flush()
-                        check(input.readUnsignedByte() == 1 && input.readUnsignedByte() == 0)
-                        val name = host.toByteArray(Charsets.US_ASCII)
-                        output.write(byteArrayOf(5, 1, 0, 3)); output.writeByte(name.size); output.write(name)
-                        output.writeShort(443); output.flush()
-                        check(input.readUnsignedByte() == 5)
-                        check(input.readUnsignedByte() == 0) { "SOCKS connect failed" }
-                        input.readUnsignedByte()
-                        when (input.readUnsignedByte()) {
-                            1 -> input.bytes(4)
-                            4 -> input.bytes(16)
-                            3 -> input.bytes(input.readUnsignedByte())
-                            else -> error("SOCKS reply")
-                        }
-                        input.readUnsignedShort()
-                    } else {
-                        val address = network.getAllByName(host).firstOrNull { it is Inet4Address }
-                            ?: network.getAllByName(host).first()
-                        raw.connect(InetSocketAddress(address, 443), 8000)
-                    }
-                    stage = "TLS"
-                    val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
-                    val tls = factory.createSocket(raw, host, 443, true) as javax.net.ssl.SSLSocket
-                    tls.use {
-                        val params = it.sslParameters
-                        params.endpointIdentificationAlgorithm = "HTTPS"
-                        it.sslParameters = params
-                        it.startHandshake()
-                        stage = "HTTP"
-                        it.outputStream.write("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
-                        it.outputStream.flush()
-                        val line = it.inputStream.bufferedReader(Charsets.US_ASCII).readLine().orEmpty()
-                        return if (line.startsWith("HTTP/")) line.substringBefore(" ", "") + " " + line.split(" ").getOrElse(1) { "?" } else "нет HTTP"
-                    }
-                } catch (e: Exception) { return "$stage: ${e.javaClass.simpleName}" }
-                finally { raw?.let { release(it) } }
-            }
             val results = linkedMapOf<String, String>()
             for (host in listOf("example.com", "www.youtube.com", "discord.com")) {
                 if (closed) break
-                results[host] = "${probeHttp(host, false)} / проверка…"
+                val address = try {
+                    val all = network.getAllByName(host)
+                    all.firstOrNull { it is Inet4Address } ?: all.first()
+                } catch (_: Exception) {
+                    results[host] = "DNS failed"
+                    probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+                    continue
+                }
+                val mode = if (splitOffset == 200) { if (host == "example.com") 0 else 104 } else splitOffset
+                results[host] = "${probeHttp(host, address, null, false)} / проверка…"
                 probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                 if (closed) break
-                results[host] = results.getValue(host).substringBefore(" / ") + " / " + probeHttp(host, true)
+                results[host] = results.getValue(host).substringBefore(" / ") + " / " + probeHttp(host, address, mode, false)
                 probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+            }
+        }
+    }
+
+    // One bounded comparison per VPN session, using the exact IP seen in real traffic.
+    // These are independent, certificate-validated TLS handshakes, never video request replay.
+    private fun startMediaProbe(host: String, address: InetAddress) {
+        if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
+        workers.execute {
+            val results = linkedMapOf<String, String>()
+            val modes = listOf("Direct" to null, "Combined" to 104, "Media TCP" to 105,
+                "Media TLS" to 106, "TCP SNI" to 102, "TLS SNI" to 103, "TCP 1" to 101)
+            for ((label, mode) in modes) {
+                if (closed) break
+                mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: проверка…")
+                results[label] = probeHttp(host, address, mode, true)
+                mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
             }
         }
     }
@@ -217,13 +252,13 @@ internal class LocalDpiSocks(
         val port = input.readUnsignedShort()
         client.soTimeout = 0
         when (cmd) {
-            1 -> connect(client, input, out, address, port)
+            1 -> connect(client, input, out, address, port, probeModes.remove(client.port))
             3 -> udp(input, out)
             else -> reply(out, 7)
         }
     }
 
-    private fun connect(client: Socket, input: DataInputStream, out: DataOutputStream, address: InetAddress, port: Int) {
+    private fun connect(client: Socket, input: DataInputStream, out: DataOutputStream, address: InetAddress, port: Int, diagnosticMode: Int?) {
         tcpAttempts.incrementAndGet()
         val family = if (address is Inet4Address) "IPv4" else "IPv6"
         val remote = try { protectedTcp() } catch (e: Exception) {
@@ -250,22 +285,27 @@ internal class LocalDpiSocks(
             val outcomeReported = java.util.concurrent.atomic.AtomicBoolean(false)
             val clientEnded = java.util.concurrent.atomic.AtomicBoolean(false)
             val rewarded = java.util.concurrent.atomic.AtomicBoolean(false)
-            if (adaptive != null && port == 443) remote.soTimeout = 1000
+            val effectiveMode = diagnosticMode ?: splitOffset
+            val learning = if (diagnosticMode == null) adaptive else null
+            if (learning != null && port == 443) remote.soTimeout = 1000
             val up = workers.submit {
                 try {
                     val target = remote.getOutputStream()
-                    if (port == 443 && splitOffset > 0) TlsRecordSplit.sendFirst(input, target, splitOffset,
+                    if (port == 443 && effectiveMode > 0) TlsRecordSplit.sendFirst(input, target, effectiveMode,
                         onHello = { host ->
-                            if (host == null) tlsUnknown.incrementAndGet()
-                            if (TlsRecordSplit.isMediaHost(host)) {
-                                isMedia.set(true)
-                                mediaSessions.incrementAndGet()
+                            if (diagnosticMode == null) {
+                                if (host == null) tlsUnknown.incrementAndGet()
+                                if (host != null && TlsRecordSplit.isMediaHost(host)) {
+                                    isMedia.set(true)
+                                    mediaSessions.incrementAndGet()
+                                    startMediaProbe(host, address)
+                                }
                             }
-                        }, selectMode = if (adaptive != null) { host ->
-                            val chosen = adaptive.choose(host)
+                        }, selectMode = if (learning != null) { host ->
+                            val chosen = learning.choose(host)
                             trial.set(chosen)
                             chosen?.mode ?: 0
-                        } else null) { splits.incrementAndGet() }
+                        } else null) { if (diagnosticMode == null) splits.incrementAndGet() }
                     if (trial.get() != null) helloSentAt.set(System.nanoTime())
                     copyCounted(input, target, tcpUp) { lastUpAt.set(System.nanoTime()) }
                     clientEnded.set(true)
