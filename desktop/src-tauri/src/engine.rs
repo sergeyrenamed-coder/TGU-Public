@@ -272,20 +272,8 @@ impl EngineState {
             return Ok(self.metrics.status(selected, runtime.local_secret.is_some()));
         }
 
-        let direct_only = crate::settings::load(&app)?.direct_only;
-        if direct_only {
-            *runtime.selected_upstream.write().map_err(|_| "Upstream selection lock is poisoned.".to_string())? = None;
-        }
-        let has_selected = runtime.selected_upstream.read()
-            .map(|value| value.is_some())
-            .unwrap_or(false);
-        if !direct_only && !has_selected {
-            if let Some(saved) = crate::profiles::selected_profile(&app)? {
-                *runtime.selected_upstream.write()
-                    .map_err(|_| "Upstream selection lock is poisoned.".to_string())? =
-                    Some(saved.to_engine_upstream());
-            }
-        }
+        let direct_only = true;
+        *runtime.selected_upstream.write().map_err(|_| "Route lock is poisoned.".to_string())? = None;
 
         let listener = TcpListener::bind((LOCAL_HOST, LOCAL_PORT))
             .await

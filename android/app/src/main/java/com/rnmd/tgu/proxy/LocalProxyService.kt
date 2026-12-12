@@ -41,9 +41,7 @@ class LocalProxyService : Service() {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     @Volatile private var server: TgWsProxyServer? = null
     private var serverJob: Job? = null
-    private var autoMonitor: ProxyAutoMonitor? = null
     @Volatile private var stopping = false
-    @Volatile private var directOnly = false
 
     override fun onCreate() {
         super.onCreate()
@@ -96,43 +94,14 @@ class LocalProxyService : Service() {
             stopSelf()
             return
         }
-        directOnly = LocalProxySettingsStore(this).directOnly()
-        val selectedUpstream = try {
-            if (directOnly) null else UpstreamProxySettingsStore(this).selectedProfile()
-        } catch (e: Exception) {
-            LocalProxyRuntime.publish(
-                LocalProxyStatus.ERROR,
-                "Could not load selected upstream: ${e.javaClass.simpleName}. Clear or reselect it in Proxy Manager."
-            )
-            persistRestoreAfterUpdate(false)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-        if (selectedUpstream != null && selectedUpstream.type == ProxyType.MTPROTO &&
-            !UpstreamProxyConnector.supportsMtProtoProfile(selectedUpstream)
-        ) {
-            LocalProxyRuntime.publish(
-                LocalProxyStatus.ERROR,
-                "Selected MTProto upstream uses WEB/FakeTLS or an unsupported secret. Choose classic MTProto or SOCKS5."
-            )
-            persistRestoreAfterUpdate(false)
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
-            return
-        }
-
-        if (!directOnly) CfProxyDomains.startBackgroundRefresh()
         val engine = TgWsProxyServer(
             config = ProxyConfig(
                 host = LocalProxySettingsStore.LOCAL_HOST,
                 port = LocalProxySettingsStore.LOCAL_PORT,
                 secret = secret,
-                cfProxyEnabled = !directOnly && selectedUpstream == null,
-                cfProxyPriority = true,
+                cfProxyEnabled = false,
                 poolSize = 2,
-                upstreamProfile = selectedUpstream,
-            ).let { if (directOnly) it.directOnlyConfig() else it },
+            ).directOnlyConfig(),
             connectivity = connectivity
         )
         engine.onStatusChange = { running ->
@@ -140,33 +109,13 @@ class LocalProxyService : Service() {
                 LocalProxyRuntime.publish(
                     if (running) LocalProxyStatus.RUNNING else LocalProxyStatus.STOPPING,
                     if (running) {
-                        val route = selectedUpstream?.let { "${it.type} upstream · ${it.host}:${it.port}" }
-                            ?: if (directOnly) "Direct experimental · Telegram WSS/TCP only" else "automatic WebSocket / Cloudflare / TCP routing"
-                        "Listening on 127.0.0.1:1443 · $route"
+                        "Локальный прокси запущен · 127.0.0.1:1443"
                     } else "Stopping the local listener…"
                 )
             }
         }
         server = engine
-        autoMonitor?.stop()
-        autoMonitor = if (directOnly) {
-            ProxyMonitorRuntime.publish(ProxyMonitorSnapshot(enabled = false, status = "Direct: upstream monitoring disabled"))
-            null
-        } else ProxyAutoMonitor(applicationContext) { profile ->
-            val current = server
-            if (current != null && !directOnly) {
-                current.reconfigureUpstream(
-                    current.configSnapshot.copy(
-                        upstreamProfile = profile,
-                        cfProxyEnabled = false,
-                    )
-                )
-                LocalProxyRuntime.publish(
-                    if (current.isRunning) LocalProxyStatus.RUNNING else LocalProxyStatus.STARTING,
-                    "Listening on 127.0.0.1:1443 · ${profile.type} upstream · ${profile.host}:${profile.port}"
-                )
-            }
-        }.also { it.start(scope) }
+        ProxyMonitorRuntime.publish(ProxyMonitorSnapshot(enabled = false, status = "Direct"))
         serverJob = scope.launch {
             try {
                 engine.start()
@@ -192,46 +141,11 @@ class LocalProxyService : Service() {
         stopSelf()
     }
 
-    private fun reconfigureUpstream() {
-        val current = server ?: return
-        if (directOnly) return // Keep this session strictly direct; saved profiles remain intact.
-        try {
-            val selected = UpstreamProxySettingsStore(this).selectedProfile()
-            if (selected != null && selected.type == ProxyType.MTPROTO &&
-                !UpstreamProxyConnector.supportsMtProtoProfile(selected)
-            ) {
-                LocalProxyRuntime.publish(
-                    LocalProxyStatus.ERROR,
-                    "Selected MTProto upstream uses WEB/FakeTLS or an unsupported secret."
-                )
-                return
-            }
-            current.reconfigureUpstream(
-                current.configSnapshot.copy(
-                    upstreamProfile = selected,
-                    cfProxyEnabled = selected == null,
-                )
-            )
-            val route = selected?.let { "${it.type} upstream · ${it.host}:${it.port}" }
-                ?: "automatic WebSocket / Cloudflare / TCP routing"
-            LocalProxyRuntime.publish(
-                if (current.isRunning) LocalProxyStatus.RUNNING else LocalProxyStatus.STARTING,
-                "Listening on 127.0.0.1:1443 · $route"
-            )
-            Log.i(TAG, "Local upstream configuration updated: ${selected?.type ?: "AUTO"}")
-        } catch (e: Exception) {
-            Log.e(TAG, "Could not reload selected upstream: ${e.javaClass.simpleName}")
-            LocalProxyRuntime.publish(
-                LocalProxyStatus.ERROR,
-                "Could not reload selected upstream: ${e.javaClass.simpleName}"
-            )
-        }
-    }
+    private fun reconfigureUpstream() { /* Legacy intent: no route change. */ }
 
     private fun stopProxy() {
         if (stopping) return
         stopping = true
-        autoMonitor?.stop()
         LocalProxyRuntime.publish(LocalProxyStatus.STOPPING, "Stopping local MTProto listener…")
         val current = server
         scope.launch {
@@ -310,8 +224,6 @@ class LocalProxyService : Service() {
 
     override fun onDestroy() {
         stopping = true
-        autoMonitor?.stop()
-        autoMonitor = null
         ProxyMonitorRuntime.publish(ProxyMonitorSnapshot(enabled = false, status = "TGU остановлен"))
         try { networkCallback?.let(connectivityManager::unregisterNetworkCallback) } catch (_: Exception) { }
         server?.stop()

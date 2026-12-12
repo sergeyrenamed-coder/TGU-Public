@@ -29,18 +29,18 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
-            auto_failover_enabled: true,
+            auto_failover_enabled: false,
             check_interval_seconds: 60,
             failure_threshold: 3,
             catalog_refresh_minutes: 5,
             failed_profile_cooldown_seconds: 600,
             switch_cooldown_seconds: 90,
-            auto_optimize_connection: true,
-            direct_only: false,
-            cloudflare_websocket_enabled: true,
+            auto_optimize_connection: false,
+            direct_only: true,
+            cloudflare_websocket_enabled: false,
             direct_websocket_first: true,
             websocket_ping_interval_seconds: 180,
-            community_feedback_enabled: true,
+            community_feedback_enabled: false,
             community_feedback_preference_set: true,
             telegram_proxy_link_fingerprint: None,
         }
@@ -49,7 +49,16 @@ impl Default for DesktopSettings {
 
 impl DesktopSettings {
     pub(crate) fn external_relay_allowed(&self) -> bool {
-        !self.direct_only
+        false // Direct-only routing is mandatory.
+    }
+
+    fn enforce_direct(&mut self) {
+        self.direct_only = true;
+        self.cloudflare_websocket_enabled = false;
+        self.auto_failover_enabled = false;
+        self.auto_optimize_connection = false;
+        self.community_feedback_enabled = false;
+        self.community_feedback_preference_set = true;
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -89,34 +98,22 @@ pub fn load(app: &AppHandle) -> Result<DesktopSettings, String> {
     let raw = fs::read_to_string(path).map_err(|e| format!("Read desktop settings: {e}"))?;
     let mut settings: DesktopSettings = serde_json::from_str(&raw)
         .map_err(|e| format!("Parse desktop settings: {e}"))?;
-    let mut needs_save = false;
-
-    // Older releases defaulted feedback to off and did not distinguish a
-    // default value from an explicit user choice. Enable it once on upgrade;
-    // after this migration, the user's opt-out is preserved.
-    if !settings.community_feedback_preference_set {
-        settings.community_feedback_enabled = true;
-        settings.community_feedback_preference_set = true;
-        needs_save = true;
-    }
-
-    // Values written by an older/newer build are always validated before use.
+    settings.enforce_direct();
     if settings.validate().is_err() {
+        let fingerprint = settings.telegram_proxy_link_fingerprint.take();
         settings = DesktopSettings::default();
-        needs_save = true;
-    }
-
-    if needs_save {
-        save(app, &settings)?;
+        settings.telegram_proxy_link_fingerprint = fingerprint;
     }
     Ok(settings)
 }
 
 pub fn save(app: &AppHandle, settings: &DesktopSettings) -> Result<(), String> {
+    let mut settings = settings.clone();
+    settings.enforce_direct();
     settings.validate()?;
     let path = settings_path(app)?;
     let temporary = path.with_extension("json.tmp");
-    let serialized = serde_json::to_vec_pretty(settings).map_err(|e| e.to_string())?;
+    let serialized = serde_json::to_vec_pretty(&settings).map_err(|e| e.to_string())?;
     fs::write(&temporary, serialized).map_err(|e| format!("Write desktop settings: {e}"))?;
     fs::rename(&temporary, path).map_err(|e| format!("Commit desktop settings: {e}"))
 }
@@ -128,7 +125,7 @@ pub fn settings_load(app: AppHandle) -> Result<DesktopSettings, String> {
 
 #[tauri::command]
 pub fn settings_save(app: AppHandle, mut settings: DesktopSettings) -> Result<DesktopSettings, String> {
-    settings.community_feedback_preference_set = true;
+    settings.enforce_direct();
     save(&app, &settings)?;
     Ok(settings)
 }
@@ -140,7 +137,7 @@ mod tests {
     #[test]
     fn defaults_match_android_monitoring_policy() {
         let settings = DesktopSettings::default();
-        assert!(settings.auto_failover_enabled);
+        assert!(!settings.auto_failover_enabled);
         assert_eq!(settings.check_interval_seconds, 60);
         assert_eq!(settings.failure_threshold, 3);
         assert_eq!(settings.catalog_refresh_minutes, 5);
@@ -150,13 +147,17 @@ mod tests {
     #[test]
     fn direct_mode_disallows_external_relay_and_migrates_old_settings() {
         let mut settings = DesktopSettings::default();
-        assert!(settings.external_relay_allowed());
+        assert!(!settings.external_relay_allowed());
         settings.direct_only = true;
         assert!(!settings.external_relay_allowed());
         let mut legacy = serde_json::to_value(DesktopSettings::default()).unwrap();
         legacy.as_object_mut().unwrap().remove("direct_only");
         let migrated: DesktopSettings = serde_json::from_value(legacy).unwrap();
-        assert!(!migrated.direct_only);
+        assert!(!migrated.external_relay_allowed());
+        let mut migrated = migrated;
+        migrated.enforce_direct();
+        assert!(migrated.direct_only);
+        assert!(!migrated.cloudflare_websocket_enabled);
     }
 
     #[test]
