@@ -72,6 +72,45 @@ internal object TlsRecordSplit {
     fun isMediaHost(host: String?): Boolean =
         host == "googlevideo.com" || host?.endsWith(".googlevideo.com") == true
 
+    // Structural metadata only: no key material, identifiers or handshake bytes retained.
+    fun extensionSummary(record: ByteArray): String {
+        fun u8(p: Int) = record[p].toInt() and 255
+        fun u16(p: Int) = (u8(p) shl 8) or u8(p + 1)
+        if (record.size < 44 || u8(0) != 22 || u8(1) != 3 || u8(5) != 1 ||
+            u16(3) != record.size - 5) return "invalid"
+        val end = 9 + ((u8(6) shl 16) or (u8(7) shl 8) or u8(8))
+        if (end !in 44..record.size) return "partial"
+        var p = 43
+        p += 1 + u8(p)
+        if (p + 2 > end) return "invalid"
+        p += 2 + u16(p)
+        if (p >= end) return "invalid"
+        p += 1 + u8(p)
+        if (p + 2 > end) return "none"
+        val extEnd = p + 2 + u16(p)
+        p += 2
+        if (extEnd > end) return "invalid"
+        var keyShare = 0
+        var padding = 0
+        var alpn = 0
+        var groups = 0
+        while (p + 4 <= extEnd) {
+            val type = u16(p)
+            val n = u16(p + 2)
+            p += 4
+            if (p + n > extEnd) return "invalid"
+            when (type) {
+                51 -> keyShare = n
+                21 -> padding = n
+                16 -> alpn = n
+                10 -> groups = n
+            }
+            p += n
+        }
+        if (p != extEnd) return "invalid"
+        return "key_share=$keyShare padding=$padding ALPN=$alpn groups=$groups"
+    }
+
     private fun mediaPlan(record: ByteArray, mode: Int, sni: Int, host: String): List<ByteArray> {
         val suffix = sni + host.lastIndexOf("googlevideo.com")
         val cuts = listOf(1, sni + 1, suffix + 3, suffix + 8)
@@ -81,8 +120,10 @@ internal object TlsRecordSplit {
             return (listOf(0) + cuts + record.size).zipWithNext { x, y -> record.copyOfRange(x, y) }
         }
         // Split handshake payload into multiple valid TLS records, preserving every byte.
-        val payloadCuts = listOf(sni + 1, suffix + 3, suffix + 8)
-            .map { it - 5 }.filter { it in 1 until record.size - 5 }.distinct().sorted()
+        val sniCuts = listOf(sni + 1, suffix + 3, suffix + 8)
+            .map { it - 5 }.filter { it in 1 until record.size - 5 }
+        val payloadCuts = (sniCuts + if (mode == 303)
+            (384 until record.size - 5 step 384).toList() else emptyList()).distinct().sorted()
         val parts = (listOf(0) + payloadCuts + (record.size - 5)).zipWithNext { x, y ->
             val n = y - x
             byteArrayOf(record[0], record[1], record[2], (n shr 8).toByte(), n.toByte()) +
@@ -101,7 +142,7 @@ internal object TlsRecordSplit {
             record[1].toInt() != 3 || record[5].toInt() != 1) return listOf(record)
         if (mode == 301) return listOf(record)
         if (mode == 107 || mode == 302) return plan(record, 106)
-        if (mode in 105..106) {
+        if (mode in 105..106 || mode == 303) {
             val host = hostname(record)
             val sni = sniOffset(record)
             if (sni != null && host != null && isMediaHost(host)) return mediaPlan(record, mode, sni, host)
@@ -121,7 +162,7 @@ internal object TlsRecordSplit {
     }
 
     /** Preserve non-TLS traffic and partial EOF without changing payload. */
-    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, onRecord: (String?, Int) -> Unit = { _, _ -> }, selectMode: ((String?) -> Int)? = null, onSplit: () -> Unit) {
+    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, onRecord: (String?, Int) -> Unit = { _, _ -> }, onExtensions: (String?, String) -> Unit = { _, _ -> }, selectMode: ((String?) -> Int)? = null, onSplit: () -> Unit) {
         val first = input.read()
         if (first < 0) return
         if (first != 22 || offset == 0) { out.write(first); out.flush(); return }
@@ -144,11 +185,12 @@ internal object TlsRecordSplit {
         }
         val host = hostname(record)
         onRecord(host, record.size)
+        if (isMediaHost(host)) onExtensions(host, extensionSummary(record))
         onHello(host)
         val mode = selectMode?.invoke(host) ?: offset
         val parts = plan(record, mode)
         for ((i, part) in parts.withIndex()) {
-            if (i > 0 && mode in listOf(101, 102, 104, 105, 106, 107, 302)) Thread.sleep(20)
+            if (i > 0 && mode in listOf(101, 102, 104, 105, 106, 107, 302, 303)) Thread.sleep(20)
             out.write(part); out.flush()
         }
         if (parts.size > 1) onSplit()

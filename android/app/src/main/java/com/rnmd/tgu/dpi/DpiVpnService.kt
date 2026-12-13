@@ -57,6 +57,7 @@ class DpiVpnService : VpnService() {
                     "GoogleVideo TLS: ${socks.mediaSessions.get()} · ответ: ${socks.mediaResponded.get()} · закрыто без ответа: ${socks.mediaNoResponse.get()} · ↓${socks.mediaDown.get()} B\n" +
                     "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
                     "CDN ClientHello: app ${socks.mediaHelloBytes.get()} B / probe ${socks.probeHelloBytes.get()} B (последние записи)\n" +
+                    "CDN extensions app: ${socks.appExtensions.get()}\nCDN extensions probe: ${socks.probeExtensions.get()}\n" +
                     "CDN первый байт: handshake ${socks.mediaServerHandshake.get()} · alert ${socks.mediaServerAlert.get()} · прочее ${socks.mediaServerOther.get()} · timeout ${socks.mediaHandshakeTimeouts.get()}\n" +
                     "Диагностический TCP: ${socks.diagnosticConnected.get()}/${socks.diagnosticAttempts.get()} · ошибок ${socks.diagnosticFailures.get()}\n" +
                     "Media ≥256 KiB: ${socks.mediaStrong.get()} · короткие: ${socks.mediaShort.get()} · зависания: ${socks.mediaStalls.get()} · TLS без SNI: ${socks.tlsUnknown.get()}\n" +
@@ -92,7 +93,7 @@ class DpiVpnService : VpnService() {
                 }
                 check(NativeDpiCore.available) { "Не удалось загрузить RNMD Native Core" }
             }
-            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200, 301, 302))
+            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200, 301, 302, 303))
             val connectivity = getSystemService(ConnectivityManager::class.java)
             fun usable(n: android.net.Network): Boolean {
                 val caps = connectivity.getNetworkCapabilities(n) ?: return false

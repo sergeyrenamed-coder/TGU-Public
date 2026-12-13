@@ -47,6 +47,8 @@ internal class LocalDpiSocks(
     val mediaHandshakeTimeouts = AtomicLong()
     val mediaHelloBytes = AtomicLong()
     val probeHelloBytes = AtomicLong()
+    val appExtensions = AtomicReference("—")
+    val probeExtensions = AtomicReference("—")
     val mediaServerHandshake = AtomicLong()
     val mediaServerAlert = AtomicLong()
     val mediaServerOther = AtomicLong()
@@ -200,7 +202,7 @@ internal class LocalDpiSocks(
                     probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                     continue
                 }
-                val mode = if (splitOffset == 200 || nativeMode(splitOffset)) { if (host == "example.com") 0 else 104 } else splitOffset
+                val mode = if (splitOffset == 200 || nativeMode(splitOffset) || splitOffset == 303) { if (host == "example.com") 0 else 104 } else splitOffset
                 results[host] = "${probeHttp(host, address, null, false)} / проверка…"
                 probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                 if (closed) break
@@ -216,7 +218,9 @@ internal class LocalDpiSocks(
         if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
         workers.execute {
             val results = linkedMapOf<String, String>()
-            val modes = if (nativeMode(splitOffset)) listOf("Direct" to null, "Media TLS" to 106,
+            val modes = if (splitOffset == 303) listOf("Direct" to null, "Media TLS" to 106,
+                "Long ClientHello" to 303)
+            else if (nativeMode(splitOffset)) listOf("Direct" to null, "Media TLS" to 106,
                 "Native window" to 301, "Native window + TLS" to 302)
             else listOf("Media TLS + MSS 512" to 107, "Media TLS" to 106, "Direct" to null, "Combined" to 104,
                 "Media TCP" to 105, "TCP SNI" to 102, "TLS SNI" to 103, "TCP 1" to 101)
@@ -380,6 +384,8 @@ internal class LocalDpiSocks(
                             if (TlsRecordSplit.isMediaHost(host)) {
                                 if (diagnostic) probeHelloBytes.set(size.toLong()) else mediaHelloBytes.set(size.toLong())
                             }
+                        }, onExtensions = { _, details ->
+                            if (diagnostic) probeExtensions.set(details) else appExtensions.set(details)
                         }, selectMode = if (learning != null) { host ->
                             val chosen = learning.choose(host)
                             trial.set(chosen)

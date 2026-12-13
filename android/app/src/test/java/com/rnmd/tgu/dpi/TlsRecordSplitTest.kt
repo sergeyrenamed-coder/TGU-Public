@@ -12,9 +12,43 @@ class TlsRecordSplitTest {
         val handshake = byteArrayOf(1, 0, 0, body.size.toByte()) + body
         return byteArrayOf(22, 3, 1, 0, handshake.size.toByte()) + handshake
     }
+    private fun largeHello(): ByteArray {
+        val record = hello("rr1---sn-test.googlevideo.com")
+        val n = 1400
+        val extension = byteArrayOf(0, 51, (n shr 8).toByte(), n.toByte()) + ByteArray(n)
+        val extended = record + extension
+        fun put16(p: Int, v: Int) {
+            extended[p] = (v shr 8).toByte()
+            extended[p + 1] = v.toByte()
+        }
+        put16(3, extended.size - 5)
+        val bodySize = extended.size - 9
+        extended[6] = (bodySize shr 16).toByte()
+        put16(7, bodySize)
+        // Synthetic fixture: session ID length=0, one cipher, one compression method.
+        put16(50, extended.size - 52)
+        return extended
+    }
+    @Test fun longHelloHasBoundedRecordsAndPreservesHandshake() {
+        val record = largeHello()
+        assertTrue(TlsRecordSplit.isMediaHost(TlsRecordSplit.hostname(record)))
+        assertTrue(TlsRecordSplit.extensionSummary(record).contains("key_share=1400"))
+        val wire = TlsRecordSplit.plan(record, 303).fold(ByteArray(0)) { x, y -> x + y }
+        val payload = java.io.ByteArrayOutputStream()
+        var p = 0
+        while (p < wire.size) {
+            assertTrue(p + 5 <= wire.size)
+            val n = ((wire[p + 3].toInt() and 255) shl 8) or (wire[p + 4].toInt() and 255)
+            assertTrue(n in 1..384)
+            assertTrue(p + 5 + n <= wire.size)
+            payload.write(wire, p + 5, n)
+            p += 5 + n
+        }
+        assertArrayEquals(record.copyOfRange(5, record.size), payload.toByteArray())
+    }
     @Test fun mediaProfilesKeepNonMediaCombinedUnchanged() {
         val record = hello("discord.com")
-        for (mode in listOf(105, 106)) {
+        for (mode in listOf(105, 106, 303)) {
             val expected = TlsRecordSplit.plan(record, 104)
             val actual = TlsRecordSplit.plan(record, mode)
             assertEquals(expected.size, actual.size)
