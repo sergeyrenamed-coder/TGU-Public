@@ -123,6 +123,7 @@ struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16 }
 #[derive(Default)]
 pub struct LabState(Mutex<Option<Runtime>>);
 impl LabState {
+    pub(crate) async fn active(&self)->bool { self.0.lock().await.as_ref().is_some_and(|r|!r.job.is_finished()) }
     pub async fn stop(&self) {
         let mut state = self.0.lock().await;
         if let Some(r) = state.as_mut() {
@@ -308,7 +309,7 @@ async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io
     result
 }
 
-async fn authorized(app: &AppHandle, expected: Option<&str>) -> Result<String,String> {
+pub(crate) async fn authorized(app: &AppHandle, expected: Option<&str>) -> Result<String,String> {
     let account = crate::rnmd_id::rnmd_status(app.clone()).await?
         .filter(|a|a.has_tgu_plus).ok_or("Требуется активная лицензия TGU+.")?;
     if expected.is_some_and(|id| id != account.user_id.as_str()) { return Err("Аккаунт RNMD ID изменился.".into()); }
@@ -327,6 +328,8 @@ pub async fn dpi_lab_stop(app: AppHandle) -> LabStatus {
 }
 #[tauri::command]
 pub async fn dpi_lab_start(app: AppHandle, strategy: u16) -> Result<LabStatus,String> {
+    let _mode=crate::dpi_reference::MODE_LOCK.lock().await;
+    if app.state::<crate::dpi_reference::ReferenceState>().active().await {return Err("Сначала останови эталонный движок.".into());}
     let m = mode(strategy)?;
     let state = app.state::<LabState>();
     let mut r = state.0.lock().await;

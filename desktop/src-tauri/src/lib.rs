@@ -10,12 +10,14 @@ mod settings;
 mod diagnostics;
 mod dpi;
 mod dpi_lab;
+mod dpi_reference;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(engine::EngineState::default())
         .manage(dpi_lab::LabState::default())
+        .manage(dpi_reference::ReferenceState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| tray::install(app))
         .on_window_event(tray::on_window_event)
@@ -34,7 +36,11 @@ pub fn run() {
             dpi::dpi_probe,
             dpi_lab::dpi_lab_start,
             dpi_lab::dpi_lab_status,
-            dpi_lab::dpi_lab_stop
+            dpi_lab::dpi_lab_stop,
+            dpi_reference::dpi_reference_status,
+            dpi_reference::dpi_reference_start,
+            dpi_reference::dpi_reference_stop,
+            dpi_reference::dpi_reference_check
         ])
         .run(tauri::generate_context!())
         .expect("error while running TGU Desktop");

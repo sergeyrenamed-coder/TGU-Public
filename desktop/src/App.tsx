@@ -5,6 +5,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Activity, Bookmark, ChevronRight, CircleHelp, ExternalLink, LayoutDashboard, LoaderCircle, Power, RefreshCw, Server, Settings, X, PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square } from "lucide-react";
 
 type Section = "overview" | "diagnostics" | "settings" | "account" | "about" | "dpi";
+type ReferenceProfile = { id: string; label: string; description: string };
+type ReferenceStatus = { active: boolean; available: boolean; directory: string; bundle: string; profiles: ReferenceProfile[]; strategy: string | null; message: string; exit_code: number | null; output: string };
+type HttpsCheck = { name: string; elapsed_ms: number; http_status: number | null; error: string | null };
 type LabStatus = { active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string; pac_requests: number; denied: number; bytes_up: number; bytes_down: number; responses: number; no_response: number; clean_eof: number; recent: string[] };
 type DpiProbe = { platform: string; status: string; windivert_dll_found: boolean; windivert_driver_found: boolean; driver_opened: boolean; resource_directory: string; win32_error: number | null; message: string };
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
@@ -93,6 +96,31 @@ function App() {
   const [strategy, setStrategy] = useState(4);
   const [labBusy, setLabBusy] = useState(false);
   const [labError, setLabError] = useState<string | null>(null);
+  const [reference, setReference] = useState<ReferenceStatus | null>(null);
+  const [refStrategy, setRefStrategy] = useState("multisplit");
+  const [refBusy, setRefBusy] = useState(false);
+  const [refError, setRefError] = useState<string | null>(null);
+  const [refChecks, setRefChecks] = useState<HttpsCheck[]>([]);
+  const [refCheckLabel, setRefCheckLabel] = useState("");
+  useEffect(() => {
+    if (section !== "dpi") return;
+    let live=true;
+    const poll=async()=>{try{const s=await invoke<ReferenceStatus>("dpi_reference_status");if(live)setReference(s);}catch{}};
+    void poll();
+    const timer=window.setInterval(()=>void poll(),1500);
+    return()=>{live=false;window.clearInterval(timer);};
+  },[section]);
+  async function toggleReference() {
+    setRefBusy(true);setRefError(null);setRefChecks([]);setRefCheckLabel("");
+    try{setReference(await (reference?.active ? invoke<ReferenceStatus>("dpi_reference_stop") : invoke<ReferenceStatus>("dpi_reference_start",{strategy:refStrategy})));}
+    catch(e){setRefError(String(e));}finally{setRefBusy(false);}
+  }
+  async function checkReference() {
+    setRefBusy(true);setRefError(null);setRefChecks([]);
+    setRefCheckLabel(reference?.active ? reference.strategy || "WinDivert" : "Direct");
+    try{setRefChecks(await invoke<HttpsCheck[]>("dpi_reference_check"));}
+    catch(e){setRefError(String(e));}finally{setRefBusy(false);}
+  }
   useEffect(() => {
     if (section !== "dpi") return;
     let live = true;
@@ -370,7 +398,7 @@ function App() {
             <button className="direct-apply" disabled={!status.engine_ready} onClick={() => void applyProxyToTelegram()}><ExternalLink size={16}/><span>Применить в Telegram</span><ChevronRight size={16}/></button>
           </section>
         </> : section === "dpi" ? <>
-          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Этап 2 — локальный потоковый тест TLS. WinDivert остаётся отдельной диагностикой.</p></div></div>
+          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Этап 3 — сравнение локального Rust-прокси и эталонного пакетного движка.</p></div></div>
           <section className="direct-card">
             <div className="direct-heading"><div className="status-main"><div className={dpiProbe?.driver_opened ? "direct-symbol on" : "direct-symbol"}><Activity size={27}/></div><div><h2>{dpiProbe?.driver_opened ? "Драйвер доступен" : "Проверка драйвера"}</h2><p>Windows x64 · WinDivert</p></div></div>
             <button type="button" className="button primary" disabled={dpiBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void runDpiProbe()}>{dpiBusy ? "Проверка…" : "Проверить"}</button></div>
@@ -379,13 +407,23 @@ function App() {
             <p>Проверка WinDivert не меняет трафик. Telegram Direct работает отдельно.</p>
           </section>
           <section className="panel settings-panel">
-            <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
+            <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || refBusy || reference?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
             <label className="form-field"><span>Стратегия (Discord и остальные целевые TLS: Combined SNI)</span><select disabled={lab?.active || labBusy} value={strategy} onChange={e => setStrategy(Number(e.target.value))}><option value={0}>Direct (контроль)</option>{[2,4,8,16].map(n => <option key={n} value={n}>TLS Micro {n} B · GoogleVideo</option>)}<option value={104}>Combined SNI · все целевые домены</option></select></label>
             <p>Chrome / Edge: отдельный тестовый профиль, PAC URL <code>http://127.0.0.1:18439/proxy.pac</code>, отключи QUIC в этом профиле. Команда запуска — в WINDOWS_DPI_LAB.md внутри архива.</p>
             <p>Контроль: открой https://example.com в тестовом браузере. Он проходит через тот же прокси, но без TLS-фрагментации. Затем проверь YouTube и Discord Web.</p>
             <p>Не изменяет системный прокси. Нативный Discord и UDP пока не поддерживаются.</p>
             {lab && <><dl className="direct-details"><div><dt>CONNECT</dt><dd>{lab.accepted}</dd></div><div><dt>Upstream</dt><dd>{lab.connected}</dd></div><div><dt>TLS split</dt><dd>{lab.split}</dd></div><div><dt>Записей в сокет</dt><dd>{lab.writes}</dd></div><div><dt>Ошибки</dt><dd>{lab.errors}</dd></div><div><dt>PAC запросы / отказано</dt><dd>{lab.pac_requests} / {lab.denied}</dd></div><div><dt>Ответ сервера / без ответа</dt><dd>{lab.responses} / {lab.no_response}</dd></div><div><dt>Чистый EOF</dt><dd>{lab.clean_eof}</dd></div><div><dt>Трафик ↑ / ↓</dt><dd>{formatBytes(lab.bytes_up)} / {formatBytes(lab.bytes_down)}</dd></div></dl><p>{lab.message}</p><details open><summary>Последние события ({lab.recent.length})</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontSize:"12px",lineHeight:"1.6"}}>{lab.recent.join("\n")}</pre><button type="button" className="button secondary" onClick={() => void navigator.clipboard.writeText(lab.recent.join("\n")).catch(() => setLabError("Не удалось скопировать журнал."))}>Копировать журнал</button></details></>}
             {labError && <p role="alert">{labError}</p>}
+          </section>
+          <section className="panel settings-panel">
+            <div className="panel-heading"><div><h3>Packet Lab · Zapret 2 (эталон)</h3><p>Отдельный upstream winws2 через WinDivert. Только TLS/443 и список целевых доменов.</p></div><button className="button primary" disabled={!reference || (!reference.active && !reference.available) || refBusy || labBusy || lab?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleReference()}>{refBusy ? "…" : reference?.active ? "Остановить" : "Запустить"}</button></div>
+            <label className="form-field"><span>Пакетная стратегия</span><select disabled={reference?.active || refBusy} value={refStrategy} onChange={e=>setRefStrategy(e.target.value)}>{reference?.profiles.map(p=><option key={p.id} value={p.id}>{p.label} · {p.description}</option>)}</select></label>
+            <p>{reference?.available ? "Эталонный пакет найден; содержимое проверяется перед запуском." : "Нужен официальный закреплённый пакет Zapret. Инструкция в WINDOWS_DPI_LAB.md; сторонние бинарники не входят в TGU."}</p>
+            {reference && <><small>{reference.directory}</small><p>{reference.message}{reference.exit_code !== null ? " · Exit "+reference.exit_code : ""}</p>{reference.output && <details><summary>Вывод winws2 (последние 4 KiB)</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{reference.output}</pre></details>}</>}
+            <button type="button" className="button secondary" disabled={refBusy || labBusy || lab?.active || !rnmdAccount?.has_tgu_plus} onClick={()=>void checkReference()}>HTTPS-тест (Direct / текущий профиль)</button>
+            {refChecks.length>0 && <><p>Профиль: {refCheckLabel}</p>{refChecks.map(q=><div className="diagnostic-row" key={q.name}><span>{q.name}</span><div><b>{q.http_status===null?"Ошибка":"HTTP "+q.http_status}</b><small>{q.error || "Ответ получен"}</small></div><strong>{q.elapsed_ms} мс</strong></div>)}</>}
+            <p>Проверяй обычный браузер без PAC. HTTP-ответ не подтверждает воспроизведение видео. Запуск требует прав администратора; не отключай защиту Windows.</p>
+            {refError && <pre role="alert" style={{whiteSpace:"pre-wrap"}}>{refError}</pre>}
           </section>
         </> : section === "settings" ? <>
           <div className="page-heading"><h1>Настройки</h1><button className="button primary" disabled={!desktopSettings || settingsSaving} onClick={() => void saveDesktopSettings()}>Сохранить</button></div>

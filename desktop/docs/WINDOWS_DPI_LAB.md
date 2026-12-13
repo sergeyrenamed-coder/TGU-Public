@@ -68,3 +68,33 @@ Transparent WinDivert redirection, native Discord and UDP/voice remain unimpleme
 
 ## Stage 2.1 — troubleshooting
 The PAC now also sends exactly example.com through the relay as an unmodified TCP control, independent of the selected strategy. Open https://example.com in the isolated browser, then https://www.youtube.com and https://discord.com/app. Reopen the browser between modes. The in-memory rolling journal keeps the last 40 connection-stage messages by service group (no raw hostnames, TLS payloads, credentials or URLs), distinguishes socket direction and Windows errors, and reports actual forwarded bytes and first upstream response classification. Clean EOF is counted separately from I/O failures. A response is not proof of successful TLS or video playback. Copy the journal for diagnosis. No transparent interception or new bypass strategy in this build.
+
+## Stage 3 — upstream reference packet laboratory
+
+The new Packet Lab is a separate, optional upstream Zapret 2 process, not an RNMD
+reimplementation. The reference package is **not redistributed by TGU**.
+Download the official bundle at the pinned revision:
+https://github.com/bol-van/zapret-win-bundle/archive/12ca9245f2bac518ad412268e1387698f12e89d5.zip
+Extract the upstream `zapret-winws` folder into `dpi/reference/` alongside the
+TGU executable. Keep the existing `dpi/windows` folder from our portable artifact.
+Do not use third-party repacks. The six required files are checked against the
+Git blob IDs of that revision, then copied to an isolated temporary directory.
+Git blob IDs are integrity identifiers, not a publisher signature. Windows driver
+signature enforcement remains enabled. Do not disable Secure Boot or antivirus.
+
+1. Stop other DPI software and the local TLS Lab. Fully exit TGU and launch
+   it as administrator on your test PC (or VM). Do not use the test PAC browser.
+2. In Packet Lab run HTTPS-test with the process stopped as the baseline.
+3. Choose a profile, launch it explicitly, rerun HTTPS-test and use a normal
+   browser for YouTube playback and Discord. Stop the profile before switching.
+4. Record the three HTTP results, actual video/Discord success, and process output.
+   The test uses certificate-validating Rustls, not Chrome's TLS fingerprint.
+5. Stop the profile after testing. No Windows service or global proxy setting is
+   created by TGU. WinDivert can install its signed driver on demand. A job object
+   bounds the child process lifetime, and sign-out, tray exit and periodic failed
+   license verification stop the worker. Filters are limited to outbound TLS/443
+   and the explicit service hostlist; there is no QUIC or Discord voice profile yet.
+
+The full research catalog is in WINDOWS_DPI_STRATEGIES.md. BlockCheck2 remains
+an independent upstream tool for broader experiments. No profile has been
+validated against the user's ISP by CI. Do not run multiple packet engines together.

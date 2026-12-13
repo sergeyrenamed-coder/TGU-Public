@@ -283,6 +283,8 @@ pub async fn rnmd_login(app: AppHandle) -> Result<Account, String> {
     app.opener().open_url(url.as_str(), None::<&str>)
         .map_err(|_| "Не удалось открыть браузер для RNMD ID.".to_string())?;
     let code = read_callback(listener, state).await?;
+    let _mode=crate::dpi_reference::MODE_LOCK.lock().await;
+    app.state::<crate::dpi_reference::ReferenceState>().stop().await;
     app.state::<crate::dpi_lab::LabState>().stop().await;
     let _guard = AUTH_LOCK.lock().await;
     let session = exchange_code(&code, &verifier).await?;
@@ -300,6 +302,8 @@ pub async fn rnmd_status(app: AppHandle) -> Result<Option<Account>, String> {
 
 #[tauri::command]
 pub async fn rnmd_logout(app: AppHandle) -> Result<(), String> {
+    let _mode=crate::dpi_reference::MODE_LOCK.lock().await;
+    app.state::<crate::dpi_reference::ReferenceState>().stop().await;
     app.state::<crate::dpi_lab::LabState>().stop().await;
     let _guard = AUTH_LOCK.lock().await;
     let session = load_session(&app)?;
