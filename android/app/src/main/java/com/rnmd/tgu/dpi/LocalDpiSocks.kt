@@ -132,7 +132,8 @@ internal class LocalDpiSocks(
         } catch (e: Exception) { release(socket); throw e }
     }
 
-    private fun probeHttp(host: String, address: InetAddress, mode: Int?, tlsOnly: Boolean): String {
+    private fun probeHttp(host: String, address: InetAddress, mode: Int?, tlsOnly: Boolean,
+        modern: Boolean = false, offerAlpn: Boolean = false): String {
         var raw: Socket? = null
         var probePort: Int? = null
         var stage = "TCP"
@@ -167,15 +168,32 @@ internal class LocalDpiSocks(
                 input.readUnsignedShort()
             } else raw.connect(InetSocketAddress(address, 443), 6500)
             stage = "TLS"
-            val factory = javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
+            val factory = if (modern) {
+                stage = "Provider"
+                val provider = org.conscrypt.Conscrypt.newProvider()
+                val context = javax.net.ssl.SSLContext.getInstance("TLS", provider)
+                val trust = javax.net.ssl.TrustManagerFactory.getInstance(javax.net.ssl.TrustManagerFactory.getDefaultAlgorithm())
+                trust.init(null as java.security.KeyStore?)
+                context.init(null, trust.trustManagers, null)
+                stage = "TLS"
+                context.socketFactory
+            } else javax.net.ssl.SSLSocketFactory.getDefault() as javax.net.ssl.SSLSocketFactory
             val tls = factory.createSocket(raw, host, 443, true) as javax.net.ssl.SSLSocket
             tls.use {
                 val params = it.sslParameters
                 params.endpointIdentificationAlgorithm = "HTTPS"
+                if (offerAlpn) params.applicationProtocols = arrayOf("h2", "http/1.1")
                 it.sslParameters = params
+                if (modern && offerAlpn) org.conscrypt.Conscrypt.setApplicationProtocols(it, arrayOf("h2", "http/1.1"))
                 val started = System.nanoTime()
                 it.startHandshake()
-                if (tlsOnly) return "TLS OK ${(System.nanoTime() - started) / 1_000_000} ms"
+                if (tlsOnly) {
+                    val alpn = if (offerAlpn) {
+                        if (modern) org.conscrypt.Conscrypt.getApplicationProtocol(it) else it.applicationProtocol
+                    } else null
+                    return "TLS OK ${(System.nanoTime() - started) / 1_000_000} ms" +
+                        if (offerAlpn) " · ALPN=${alpn ?: "none"}" else ""
+                }
                 stage = "HTTP"
                 it.outputStream.write("GET / HTTP/1.1\r\nHost: $host\r\nConnection: close\r\n\r\n".toByteArray(Charsets.US_ASCII))
                 it.outputStream.flush()
@@ -183,6 +201,7 @@ internal class LocalDpiSocks(
                 return if (line.startsWith("HTTP/")) line.split(" ").take(2).joinToString(" ") else "нет HTTP"
             }
         } catch (e: Exception) { return "$stage: ${e.javaClass.simpleName}" }
+        catch (e: LinkageError) { return "Provider: ${e.javaClass.simpleName}" }
         finally {
             probePort?.let { probeModes.remove(it) }
             raw?.let { release(it) }
@@ -240,6 +259,23 @@ internal class LocalDpiSocks(
                     }
                 }
                 mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+            }
+            if (splitOffset == 303) {
+                // Both providers offer the same ALPN list. Measure what was actually sent,
+                // rather than assuming a provider's default includes a hybrid share.
+                for ((label, modern, mode) in listOf(
+                    Triple("System + ALPN / Media TLS", false, 106),
+                    Triple("Modern + ALPN / Media TLS", true, 106),
+                    Triple("Modern + ALPN / Long Hello", true, 303)
+                )) {
+                    if (closed) break
+                    probeHelloBytes.set(0)
+                    probeExtensions.set("—")
+                    mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: проверка…")
+                    val outcome = probeHttp(host, address, mode, true, modern, true)
+                    results[label] = "$outcome · ${probeHelloBytes.get()} B · ${probeExtensions.get()}"
+                    mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
+                }
             }
         }
     }

@@ -94,13 +94,29 @@ internal object TlsRecordSplit {
         var padding = 0
         var alpn = 0
         var groups = 0
+        var shares = "—"
         while (p + 4 <= extEnd) {
             val type = u16(p)
             val n = u16(p + 2)
             p += 4
             if (p + n > extEnd) return "invalid"
             when (type) {
-                51 -> keyShare = n
+                51 -> {
+                    keyShare = n
+                    val ids = mutableListOf<String>()
+                    if (n >= 2 && u16(p) == n - 2) {
+                        var q = p + 2
+                        while (q + 4 <= p + n && ids.size < 16) {
+                            val id = u16(q)
+                            val size = u16(q + 2)
+                            q += 4
+                            if (q + size > p + n) break
+                            ids.add("0x%04x".format(java.util.Locale.ROOT, id))
+                            q += size
+                        }
+                        if (q == p + n) shares = ids.joinToString(",")
+                    }
+                }
                 21 -> padding = n
                 16 -> alpn = n
                 10 -> groups = n
@@ -108,7 +124,7 @@ internal object TlsRecordSplit {
             p += n
         }
         if (p != extEnd) return "invalid"
-        return "key_share=$keyShare padding=$padding ALPN=$alpn groups=$groups"
+        return "key_share=$keyShare padding=$padding ALPN=$alpn groups=$groups shares=$shares"
     }
 
     private fun mediaPlan(record: ByteArray, mode: Int, sni: Int, host: String): List<ByteArray> {

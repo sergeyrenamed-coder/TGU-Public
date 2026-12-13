@@ -78,6 +78,8 @@ kotlin {
 
 dependencies {
     implementation(files("libs/hev-socks5-tunnel.aar"))
+    // Isolated diagnostic TLS provider; never installed globally.
+    implementation("org.conscrypt:conscrypt-android:2.10.0")
     testImplementation("junit:junit:4.13.2")
 
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2")

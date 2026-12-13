@@ -29,6 +29,18 @@ class TlsRecordSplitTest {
         put16(50, extended.size - 52)
         return extended
     }
+    @Test fun extractsOnlyKeyShareGroupIdsFromValidVector() {
+        val record = largeHello()
+        val p = record.size - 1400
+        // One 1394-byte synthetic key share; do not expose its key bytes.
+        record[p] = 0x05
+        record[p + 1] = 0x76
+        record[p + 2] = 0x11
+        record[p + 3] = 0xec.toByte()
+        record[p + 4] = 0x05
+        record[p + 5] = 0x72
+        assertTrue(TlsRecordSplit.extensionSummary(record).contains("shares=0x11ec"))
+    }
     @Test fun longHelloHasBoundedRecordsAndPreservesHandshake() {
         val record = largeHello()
         assertTrue(TlsRecordSplit.isMediaHost(TlsRecordSplit.hostname(record)))
