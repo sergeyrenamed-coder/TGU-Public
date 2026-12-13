@@ -60,7 +60,7 @@ internal fun DpiScreen() {
         }
         HorizontalDivider(color = Color(0xFF292929))
         Text("TLS-стратегия", color = foreground, style = MaterialTheme.typography.titleMedium)
-        for ((value, label) in listOf(200 to "RNMD Adaptive (эксперимент)", 0 to "Контроль", 1 to "TLS Record 1", 2 to "TLS Record 2", 8 to "TLS Record 8",
+        for ((value, label) in listOf(302 to "RNMD Native: Window + Media TLS", 301 to "RNMD Native: Window", 200 to "RNMD Adaptive (эксперимент)", 0 to "Контроль", 1 to "TLS Record 1", 2 to "TLS Record 2", 8 to "TLS Record 8",
             101 to "TCP Split 1", 102 to "TCP Split SNI", 103 to "TLS Record SNI", 104 to "Combined SNI", 105 to "Combined + Media TCP", 106 to "Combined + Media TLS", 107 to "Media TLS + MSS 512 (Lab)")) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 RadioButton(selected = split == value, enabled = !status.active && !status.busy, onClick = {
@@ -86,6 +86,7 @@ internal fun DpiScreen() {
                 if (request == null) start() else permission.launch(request)
             }
         }) { Text(if (status.active) "Выключить DPI" else "Включить DPI") }
+        if (split in 301..302) Text("Native Lab: выбери только YouTube. Эксперимент с TCP-окном.", color = muted, fontSize = 12.sp)
         Text("Проверь видео и сообщения вручную.", color = muted, fontSize = 11.sp)
     }
 }

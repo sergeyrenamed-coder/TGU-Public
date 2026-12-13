@@ -99,7 +99,8 @@ internal object TlsRecordSplit {
     fun plan(record: ByteArray, mode: Int): List<ByteArray> {
         if (record.size < 7 || record[0].toInt() != 22 ||
             record[1].toInt() != 3 || record[5].toInt() != 1) return listOf(record)
-        if (mode == 107) return plan(record, 106)
+        if (mode == 301) return listOf(record)
+        if (mode == 107 || mode == 302) return plan(record, 106)
         if (mode in 105..106) {
             val host = hostname(record)
             val sni = sniOffset(record)
@@ -147,7 +148,7 @@ internal object TlsRecordSplit {
         val mode = selectMode?.invoke(host) ?: offset
         val parts = plan(record, mode)
         for ((i, part) in parts.withIndex()) {
-            if (i > 0 && mode in listOf(101, 102, 104, 105, 106, 107)) Thread.sleep(20)
+            if (i > 0 && mode in listOf(101, 102, 104, 105, 106, 107, 302)) Thread.sleep(20)
             out.write(part); out.flush()
         }
         if (parts.size > 1) onSplit()

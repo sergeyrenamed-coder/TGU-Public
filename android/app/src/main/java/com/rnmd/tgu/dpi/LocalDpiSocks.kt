@@ -29,6 +29,12 @@ internal class LocalDpiSocks(
     val tcpCount = AtomicLong()
     val mssApplied = AtomicLong()
     val mssRejected = AtomicLong()
+    val nativeApplied = AtomicLong()
+    val nativeRejected = AtomicLong()
+    val nativeReleased = AtomicLong()
+    val nativeReleaseErrors = AtomicLong()
+    val nativeLast = AtomicReference("—")
+    private fun nativeMode(mode: Int) = mode == 301 || mode == 302
     val splits = AtomicLong()
     val mediaSessions = AtomicLong()
     val mediaResponded = AtomicLong()
@@ -194,7 +200,7 @@ internal class LocalDpiSocks(
                     probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                     continue
                 }
-                val mode = if (splitOffset == 200) { if (host == "example.com") 0 else 104 } else splitOffset
+                val mode = if (splitOffset == 200 || nativeMode(splitOffset)) { if (host == "example.com") 0 else 104 } else splitOffset
                 results[host] = "${probeHttp(host, address, null, false)} / проверка…"
                 probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                 if (closed) break
@@ -210,7 +216,9 @@ internal class LocalDpiSocks(
         if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
         workers.execute {
             val results = linkedMapOf<String, String>()
-            val modes = listOf("Media TLS + MSS 512" to 107, "Media TLS" to 106, "Direct" to null, "Combined" to 104,
+            val modes = if (nativeMode(splitOffset)) listOf("Direct" to null, "Media TLS" to 106,
+                "Native window" to 301, "Native window + TLS" to 302)
+            else listOf("Media TLS + MSS 512" to 107, "Media TLS" to 106, "Direct" to null, "Combined" to 104,
                 "Media TCP" to 105, "TCP SNI" to 102, "TLS SNI" to 103, "TCP 1" to 101)
             var hintApplied = false
             for ((label, mode) in modes) {
@@ -307,12 +315,30 @@ internal class LocalDpiSocks(
             if (!diagnostic) recordError("TCP bind $family", e)
             reply(out, 1); return
         }
+        val effectiveMode = diagnosticMode ?: splitOffset
+        val window = if (port == 443 && nativeMode(effectiveMode)) NativeDpiCore.Window(remote) else null
+        fun releaseWindow() {
+            if (window?.release() == true) {
+                nativeReleased.incrementAndGet()
+                nativeLast.set(window.describe())
+            } else if (window?.releaseFailed == true) {
+                nativeReleaseErrors.incrementAndGet()
+                nativeLast.set(window.describe())
+            }
+        }
         try {
             client.tcpNoDelay = true
-            if (port == 443 && (diagnosticMode ?: splitOffset) == 107) {
+            if (window != null) {
+                if (window.apply()) nativeApplied.incrementAndGet()
+                else nativeRejected.incrementAndGet()
+                nativeLast.set(window.describe())
+                if (!window.applied) throw IOException("Native window unavailable: ${window.describe()}")
+            }
+            if (port == 443 && effectiveMode == 107) {
                 if (!configureExperimentalMss(remote)) throw IOException("Experimental TCP_MAXSEG unavailable")
             }
             remote.connect(InetSocketAddress(address, port), 8000)
+            if (window != null) nativeLast.set(window.describe())
         } catch (e: Exception) {
             failures.incrementAndGet()
             if (!diagnostic) recordError("TCP $family:$port", e)
@@ -334,7 +360,6 @@ internal class LocalDpiSocks(
             val mediaCounted = java.util.concurrent.atomic.AtomicBoolean(false)
             val countedUp = if (diagnostic) AtomicLong() else tcpUp
             val firstServerType = AtomicLong(-1)
-            val effectiveMode = diagnosticMode ?: splitOffset
             val learning = if (diagnosticMode == null) adaptive else null
             if (!diagnostic && port == 443 && effectiveMode > 0) remote.soTimeout = 1000
             val up = workers.submit {
@@ -342,6 +367,9 @@ internal class LocalDpiSocks(
                     val target = remote.getOutputStream()
                     if (port == 443 && effectiveMode > 0) TlsRecordSplit.sendFirst(input, target, effectiveMode,
                         onHello = { host ->
+                            // Only keep the experiment active for media CDN traffic.
+                            // The pre-connect clamp necessarily affects the SYN for other HTTPS sessions.
+                            if (!TlsRecordSplit.isMediaHost(host)) releaseWindow()
                             if (diagnosticMode == null) {
                                 if (host == null) tlsUnknown.incrementAndGet()
                                 if (host != null && TlsRecordSplit.isMediaHost(host)) {
@@ -360,7 +388,10 @@ internal class LocalDpiSocks(
                             chosen?.mode ?: 0
                         } else null) { if (diagnosticMode == null) splits.incrementAndGet() }
                     if (trial.get() != null || isMedia.get()) helloSentAt.set(System.nanoTime())
-                    copyCounted(input, target, countedUp) { lastUpAt.set(System.nanoTime()) }
+                    copyCounted(input, target, countedUp) {
+                        lastUpAt.set(System.nanoTime())
+                        if (trialBytes.get() > 0) releaseWindow()
+                    }
                     clientEnded.set(true)
                     runCatching { remote.shutdownOutput() }
                 } catch (_: Exception) { clientEnded.set(true); release(remote) }
@@ -410,6 +441,7 @@ internal class LocalDpiSocks(
                     }
                     lastDownAt.set(System.nanoTime())
                     val total = trialBytes.addAndGet(n.toLong())
+                    if (total >= 16384L) releaseWindow()
                     val t = trial.get()
                     if (isMedia.get() && total >= 262144L && mediaCounted.compareAndSet(false, true)) mediaStrong.incrementAndGet()
                     if (t != null && total >= t.threshold && rewarded.compareAndSet(false, true)) {
@@ -422,6 +454,7 @@ internal class LocalDpiSocks(
                     outcomeReported.compareAndSet(false, true)) {
                     trial.get()?.let { adaptive?.failure(it) }
                 }
+                if (window != null && window.applied) nativeLast.set(window.describe())
                 if (isMedia.get()) {
                     if (!responded.get()) mediaNoResponse.incrementAndGet()
                     else if (trialBytes.get() < 262144L) mediaShort.incrementAndGet()

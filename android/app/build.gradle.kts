@@ -14,6 +14,13 @@ val tguCommunityApiBaseUrl = providers.gradleProperty("TGU_COMMUNITY_API_BASE_UR
 android {
     namespace = "com.rnmd.tgu"
     compileSdk = 36
+    ndkVersion = "27.2.12479018"
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
+    }
 
     defaultConfig {
         applicationId = "com.rnmd.tgu"

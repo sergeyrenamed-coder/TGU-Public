@@ -1,0 +1,5 @@
+cmake_minimum_required(VERSION 3.22.1)
+project(rnmd_dpi LANGUAGES CXX)
+add_library(rnmd_dpi SHARED native_dpi.cpp)
+target_compile_features(rnmd_dpi PRIVATE cxx_std_17)
+target_compile_options(rnmd_dpi PRIVATE -Wall -Wextra -Werror)

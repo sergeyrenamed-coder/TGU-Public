@@ -2,7 +2,7 @@ name: TGU Android CI
 
 on:
   push:
-    branches: [main, feature/direct-engine, feature/android-dpi]
+    branches: [main, feature/direct-engine, feature/android-dpi, feature/native-dpi-core]
     paths:
       - "android/**"
       - ".github/workflows/build-android.yml"
@@ -43,7 +43,7 @@ jobs:
           packages: 'platform-tools'
 
       - name: Install Android SDK packages
-        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0"
+        run: sdkmanager "platform-tools" "platforms;android-36" "build-tools;35.0.0" "ndk;27.2.12479018" "cmake;3.22.1"
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -80,6 +80,11 @@ jobs:
 
       - name: Fetch pinned local TUN adapter
         run: bash scripts/fetch-dpi-adapter.sh
+
+      - name: Native loopback tests
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror app/src/main/cpp/socket_test.cpp -pthread -o "$RUNNER_TEMP/rnmd-native-test"
+          "$RUNNER_TEMP/rnmd-native-test"
 
       - name: Build APK and run unit tests
         run: gradle --no-daemon --stacktrace :app:assembleDebug :app:testDebugUnitTest

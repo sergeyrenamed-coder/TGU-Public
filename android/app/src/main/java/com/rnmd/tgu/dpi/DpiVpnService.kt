@@ -51,6 +51,8 @@ class DpiVpnService : VpnService() {
                     "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
                     "TCP трафик: ↑${socks.tcpUp.get()} B ↓${socks.tcpDown.get()} B · Split: ${socks.splits.get()}\n" +
                     "Adaptive: ${socks.adaptiveSummary()} · timeout: ${socks.adaptiveTimeouts.get()}\n" +
+                    "Native Core: ${if (NativeDpiCore.available) "JNI OK" else "недоступен"} · window: ${socks.nativeApplied.get()} / отказ ${socks.nativeRejected.get()} · снято ${socks.nativeReleased.get()} / ошибка ${socks.nativeReleaseErrors.get()}\n" +
+                    "Native TCP: ${socks.nativeLast.get()}\n" +
                     "MSS 512: принято ОС ${socks.mssApplied.get()} · отказ ${socks.mssRejected.get()}\n" +
                     "GoogleVideo TLS: ${socks.mediaSessions.get()} · ответ: ${socks.mediaResponded.get()} · закрыто без ответа: ${socks.mediaNoResponse.get()} · ↓${socks.mediaDown.get()} B\n" +
                     "UDP: ${socks.udpCount.get()} → / ${socks.udpReplies.get()} ← · DNS: ${socks.dnsSent.get()} → / ${socks.dnsReplies.get()} ←\n" +
@@ -84,7 +86,13 @@ class DpiVpnService : VpnService() {
             val apps = intent.getStringArrayListExtra(APPS).orEmpty().filter { it in DpiRuntime.apps }
             require(apps.isNotEmpty()) { "Выбери приложения" }
             val offset = intent.getIntExtra(SPLIT, 1)
-            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200))
+            if (offset in 301..302) {
+                require(apps.toSet() == setOf("com.google.android.youtube")) {
+                    "Native Lab: выбери только YouTube"
+                }
+                check(NativeDpiCore.available) { "Не удалось загрузить RNMD Native Core" }
+            }
+            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200, 301, 302))
             val connectivity = getSystemService(ConnectivityManager::class.java)
             fun usable(n: android.net.Network): Boolean {
                 val caps = connectivity.getNetworkCapabilities(n) ?: return false
