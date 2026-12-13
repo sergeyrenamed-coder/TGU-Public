@@ -127,6 +127,33 @@ internal object TlsRecordSplit {
         return "key_share=$keyShare padding=$padding ALPN=$alpn groups=$groups shares=$shares"
     }
 
+    private val microSizes = mapOf(
+        310 to 2, 311 to 4, 312 to 8, 313 to 16, 314 to 32,
+        315 to 2, 316 to 4, 317 to 8, 318 to 16, 319 to 32
+    )
+
+    fun isMicroMode(mode: Int): Boolean = mode in microSizes
+    fun isTlsMicroMode(mode: Int): Boolean = mode in 315..319
+    fun microChunkSize(mode: Int): Int? = microSizes[mode]
+    fun microLabel(mode: Int): String? = microChunkSize(mode)?.let {
+        "${if (isTlsMicroMode(mode)) "TLS" else "TCP"} Micro $it B"
+    }
+
+    private fun tcpMicroParts(record: ByteArray, size: Int): List<ByteArray> =
+        (record.indices step size).map { start ->
+            record.copyOfRange(start, minOf(start + size, record.size))
+        }
+
+    private fun tlsMicroParts(record: ByteArray, size: Int): List<ByteArray> {
+        val payloadSize = record.size - 5
+        return (0 until payloadSize step size).map { start ->
+            val end = minOf(start + size, payloadSize)
+            val length = end - start
+            byteArrayOf(record[0], record[1], record[2], (length shr 8).toByte(), length.toByte()) +
+                record.copyOfRange(5 + start, 5 + end)
+        }
+    }
+
     private fun mediaPlan(record: ByteArray, mode: Int, sni: Int, host: String): List<ByteArray> {
         val suffix = sni + host.lastIndexOf("googlevideo.com")
         val cuts = listOf(1, sni + 1, suffix + 3, suffix + 8)
@@ -151,11 +178,18 @@ internal object TlsRecordSplit {
     }
 
     // 0=control; 1/2/8=legacy TLS record offsets;
-    // 101=TCP write split at byte 1; 102=TCP write split inside SNI;
-    // 103=TLS record split inside SNI; 104=combined SNI record and TCP write split.
+    // 101-107=existing TCP/TLS experiments; 301-303=native and long-hello labs;
+    // 310-314=TCP micro-writes; 315-319=TLS-record micro-fragments.
+
     fun plan(record: ByteArray, mode: Int): List<ByteArray> {
         if (record.size < 7 || record[0].toInt() != 22 ||
             record[1].toInt() != 3 || record[5].toInt() != 1) return listOf(record)
+        if (isMicroMode(mode)) {
+            val host = hostname(record)
+            val size = microChunkSize(mode) ?: return listOf(record)
+            if (!isMediaHost(host)) return plan(record, 104)
+            return if (isTlsMicroMode(mode)) tlsMicroParts(record, size) else tcpMicroParts(record, size)
+        }
         if (mode == 301) return listOf(record)
         if (mode == 107 || mode == 302) return plan(record, 106)
         if (mode in 105..106 || mode == 303) {
@@ -178,7 +212,7 @@ internal object TlsRecordSplit {
     }
 
     /** Preserve non-TLS traffic and partial EOF without changing payload. */
-    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, onRecord: (String?, Int) -> Unit = { _, _ -> }, onExtensions: (String?, String) -> Unit = { _, _ -> }, selectMode: ((String?) -> Int)? = null, onSplit: () -> Unit) {
+    fun sendFirst(input: DataInputStream, out: OutputStream, offset: Int, onHello: (String?) -> Unit = {}, onRecord: (String?, Int) -> Unit = { _, _ -> }, onExtensions: (String?, String) -> Unit = { _, _ -> }, onMicro: (Int, Int) -> Unit = { _, _ -> }, selectMode: ((String?) -> Int)? = null, onSplit: () -> Unit) {
         val first = input.read()
         if (first < 0) return
         if (first != 22 || offset == 0) { out.write(first); out.flush(); return }
@@ -205,6 +239,7 @@ internal object TlsRecordSplit {
         onHello(host)
         val mode = selectMode?.invoke(host) ?: offset
         val parts = plan(record, mode)
+        if (isMicroMode(mode) && isMediaHost(host)) onMicro(mode, parts.size)
         for ((i, part) in parts.withIndex()) {
             if (i > 0 && mode in listOf(101, 102, 104, 105, 106, 107, 302, 303)) Thread.sleep(20)
             out.write(part); out.flush()

@@ -51,6 +51,7 @@ class DpiVpnService : VpnService() {
                     "TCP: ${socks.tcpCount.get()}/${socks.tcpAttempts.get()} · ошибок TCP: ${socks.tcpFailures.get()}\n" +
                     "TCP трафик: ↑${socks.tcpUp.get()} B ↓${socks.tcpDown.get()} B · Split: ${socks.splits.get()}\n" +
                     "Adaptive: ${socks.adaptiveSummary()} · timeout: ${socks.adaptiveTimeouts.get()}\n" +
+                    "Micro Lab: соединений ${socks.microConnections.get()} · chunks/records ${socks.microParts.get()} · ${socks.microLast.get()}\n" +
                     "Native Core: ${if (NativeDpiCore.available) "JNI OK" else "недоступен"} · window: ${socks.nativeApplied.get()} / отказ ${socks.nativeRejected.get()} · снято ${socks.nativeReleased.get()} / ошибка ${socks.nativeReleaseErrors.get()}\n" +
                     "Native TCP: ${socks.nativeLast.get()}\n" +
                     "MSS 512: принято ОС ${socks.mssApplied.get()} · отказ ${socks.mssRejected.get()}\n" +
@@ -93,7 +94,15 @@ class DpiVpnService : VpnService() {
                 }
                 check(NativeDpiCore.available) { "Не удалось загрузить RNMD Native Core" }
             }
-            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200, 301, 302, 303))
+            if (TlsRecordSplit.isMicroMode(offset)) {
+                require(apps.toSet() == setOf("com.google.android.youtube")) {
+                    "Micro-Split Lab: выбери только YouTube"
+                }
+                require(intent.getBooleanExtra(QUIC, true)) {
+                    "Micro-Split Lab: включи отключение QUIC"
+                }
+            }
+            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200, 301, 302, 303) + (310..319).toList())
             val connectivity = getSystemService(ConnectivityManager::class.java)
             fun usable(n: android.net.Network): Boolean {
                 val caps = connectivity.getNetworkCapabilities(n) ?: return false

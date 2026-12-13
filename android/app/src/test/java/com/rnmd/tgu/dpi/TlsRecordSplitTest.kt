@@ -58,6 +58,46 @@ class TlsRecordSplitTest {
         }
         assertArrayEquals(record.copyOfRange(5, record.size), payload.toByteArray())
     }
+    @Test fun tcpMicroProfilesPreserveOriginalWireBytesAndBoundEachWrite() {
+        val record = hello("rr1---sn-test.googlevideo.com")
+        for (mode in 310..314) {
+            val size = requireNotNull(TlsRecordSplit.microChunkSize(mode))
+            val parts = TlsRecordSplit.plan(record, mode)
+            assertTrue(parts.size > 1)
+            assertTrue(parts.all { it.size in 1..size })
+            assertArrayEquals(record, parts.fold(ByteArray(0)) { a, b -> a + b })
+            assertTrue(TlsRecordSplit.microLabel(mode)?.startsWith("TCP") == true)
+        }
+    }
+    @Test fun tlsMicroProfilesPreserveHandshakeAcrossBoundedRecords() {
+        val record = largeHello()
+        for (mode in 315..319) {
+            val size = requireNotNull(TlsRecordSplit.microChunkSize(mode))
+            val parts = TlsRecordSplit.plan(record, mode)
+            assertTrue(parts.size > 1)
+            val payload = java.io.ByteArrayOutputStream()
+            for (part in parts) {
+                assertEquals(22, part[0].toInt() and 255)
+                assertEquals(record[1].toInt() and 255, part[1].toInt() and 255)
+                assertEquals(record[2].toInt() and 255, part[2].toInt() and 255)
+                val n = ((part[3].toInt() and 255) shl 8) or (part[4].toInt() and 255)
+                assertEquals(part.size - 5, n)
+                assertTrue(n in 1..size)
+                payload.write(part, 5, n)
+            }
+            assertArrayEquals(record.copyOfRange(5, record.size), payload.toByteArray())
+            assertTrue(TlsRecordSplit.microLabel(mode)?.startsWith("TLS") == true)
+        }
+    }
+    @Test fun microProfilesLeaveNonMediaOnExistingCombinedPlan() {
+        val record = hello("discord.com")
+        val expected = TlsRecordSplit.plan(record, 104)
+        for (mode in 310..319) {
+            val actual = TlsRecordSplit.plan(record, mode)
+            assertEquals(expected.size, actual.size)
+            expected.zip(actual).forEach { (a, b) -> assertArrayEquals(a, b) }
+        }
+    }
     @Test fun mediaProfilesKeepNonMediaCombinedUnchanged() {
         val record = hello("discord.com")
         for (mode in listOf(105, 106, 303)) {

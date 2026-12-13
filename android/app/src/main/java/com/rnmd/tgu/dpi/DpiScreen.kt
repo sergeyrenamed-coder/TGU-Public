@@ -69,6 +69,24 @@ internal fun DpiScreen() {
                 Text(label, color = foreground)
             }
         }
+        Text("Micro-Split Lab · TCP writes", color = foreground, style = MaterialTheme.typography.titleSmall)
+        for ((value, label) in listOf(310 to "TCP Micro 2 B", 311 to "TCP Micro 4 B", 312 to "TCP Micro 8 B", 313 to "TCP Micro 16 B", 314 to "TCP Micro 32 B")) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = split == value, enabled = !status.active && !status.busy, onClick = {
+                    split = value; prefs.edit().putInt("split", value).apply()
+                })
+                Text(label, color = foreground)
+            }
+        }
+        Text("Micro-Split Lab · TLS records", color = foreground, style = MaterialTheme.typography.titleSmall)
+        for ((value, label) in listOf(315 to "TLS Micro 2 B", 316 to "TLS Micro 4 B", 317 to "TLS Micro 8 B", 318 to "TLS Micro 16 B", 319 to "TLS Micro 32 B")) {
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                RadioButton(selected = split == value, enabled = !status.active && !status.busy, onClick = {
+                    split = value; prefs.edit().putInt("split", value).apply()
+                })
+                Text(label, color = foreground)
+            }
+        }
         HorizontalDivider(color = Color(0xFF292929))
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.weight(1f)) {
@@ -87,6 +105,7 @@ internal fun DpiScreen() {
             }
         }) { Text(if (status.active) "Выключить DPI" else "Включить DPI") }
         if (split in 301..302) Text("Native Lab: выбери только YouTube. Эксперимент с TCP-окном.", color = muted, fontSize = 12.sp)
+        if (TlsRecordSplit.isMicroMode(split)) Text("Micro Lab: только YouTube, отключение QUIC обязательно. TCP Micro делит записи в сокет; TLS Micro создаёт короткие TLS-записи. Это не гарантирует отдельные сетевые пакеты.", color = muted, fontSize = 12.sp)
         Text("Проверь видео и сообщения вручную.", color = muted, fontSize = 11.sp)
     }
 }

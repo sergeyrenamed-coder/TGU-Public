@@ -49,6 +49,9 @@ internal class LocalDpiSocks(
     val probeHelloBytes = AtomicLong()
     val appExtensions = AtomicReference("—")
     val probeExtensions = AtomicReference("—")
+    val microConnections = AtomicLong()
+    val microParts = AtomicLong()
+    val microLast = AtomicReference("—")
     val mediaServerHandshake = AtomicLong()
     val mediaServerAlert = AtomicLong()
     val mediaServerOther = AtomicLong()
@@ -221,7 +224,7 @@ internal class LocalDpiSocks(
                     probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                     continue
                 }
-                val mode = if (splitOffset == 200 || nativeMode(splitOffset) || splitOffset == 303) { if (host == "example.com") 0 else 104 } else splitOffset
+                val mode = if (splitOffset == 200 || nativeMode(splitOffset) || splitOffset == 303 || TlsRecordSplit.isMicroMode(splitOffset)) { if (host == "example.com") 0 else 104 } else splitOffset
                 results[host] = "${probeHttp(host, address, null, false)} / проверка…"
                 probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                 if (closed) break
@@ -237,7 +240,10 @@ internal class LocalDpiSocks(
         if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
         workers.execute {
             val results = linkedMapOf<String, String>()
-            val modes = if (splitOffset == 303) listOf("Direct" to null, "Media TLS" to 106,
+            val modes = if (TlsRecordSplit.isMicroMode(splitOffset)) listOf("Direct" to null,
+                "Media TLS" to 106, "Long ClientHello" to 303,
+                (TlsRecordSplit.microLabel(splitOffset) ?: "Micro") to splitOffset)
+            else if (splitOffset == 303) listOf("Direct" to null, "Media TLS" to 106,
                 "Long ClientHello" to 303)
             else if (nativeMode(splitOffset)) listOf("Direct" to null, "Media TLS" to 106,
                 "Native window" to 301, "Native window + TLS" to 302)
@@ -422,6 +428,12 @@ internal class LocalDpiSocks(
                             }
                         }, onExtensions = { _, details ->
                             if (diagnostic) probeExtensions.set(details) else appExtensions.set(details)
+                        }, onMicro = { mode, count ->
+                            if (!diagnostic) {
+                                microConnections.incrementAndGet()
+                                microParts.addAndGet(count.toLong())
+                                microLast.set("${TlsRecordSplit.microLabel(mode)} · chunks/records=$count")
+                            }
                         }, selectMode = if (learning != null) { host ->
                             val chosen = learning.choose(host)
                             trial.set(chosen)
