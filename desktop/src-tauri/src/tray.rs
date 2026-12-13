@@ -40,6 +40,7 @@ fn quit_gracefully(app: &AppHandle) {
     // stops the listener, letting the process terminate normally afterward.
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
+        app.state::<crate::dpi_lab::LabState>().stop().await;
         app.state::<crate::engine::EngineState>().stop().await;
         app.exit(0);
     });

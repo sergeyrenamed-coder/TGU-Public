@@ -1,0 +1,329 @@
+//! Explicit loopback CONNECT/PAC test transport. No transparent interception or MITM.
+use serde::Serialize;
+use std::{sync::{Arc, Mutex as StdMutex, atomic::{AtomicU64, Ordering}}, time::Duration};
+use tauri::{AppHandle, Manager};
+use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Mutex, task::{JoinHandle, JoinSet}, time::{timeout, interval, MissedTickBehavior}};
+
+const MAX_SESSIONS: usize = 96;
+const PORT: u16 = 18439;
+const HOSTS: &[&str] = &["youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtubei.googleapis.com", "youtube.googleapis.com", "discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media"];
+
+fn domain(host: &str, suffix: &str) -> bool {
+    host == suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
+}
+fn allowed(host: &str) -> bool { HOSTS.iter().any(|d| domain(host, d)) }
+fn media(host: &str) -> bool { domain(host, "googlevideo.com") }
+
+fn be16(b: &[u8], p: usize) -> Option<usize> {
+    Some(u16::from_be_bytes(b.get(p..p+2)?.try_into().ok()?) as usize)
+}
+
+// Parse a complete initial ClientHello; malformed/partial records pass unchanged.
+fn sni(b: &[u8]) -> Option<(usize, &str)> {
+    if b.len() < 44 || b[0] != 22 || b[1] != 3 || b[5] != 1 || be16(b,3)? != b.len()-5 { return None; }
+    let end = 9 + ((b[6] as usize)<<16) + ((b[7] as usize)<<8) + b[8] as usize;
+    if end != b.len() { return None; }
+    let mut p = 43;
+    p += 1 + *b.get(p)? as usize;
+    p += 2 + be16(b,p)?;
+    p += 1 + *b.get(p)? as usize;
+    let ext_end = p + 2 + be16(b,p)?;
+    p += 2;
+    if ext_end != end { return None; }
+    while p+4 <= ext_end {
+        let kind = be16(b,p)?;
+        let next = p+4+be16(b,p+2)?;
+        p += 4;
+        if next > ext_end { return None; }
+        if kind == 0 {
+            let names_end = p+2+be16(b,p)?;
+            p += 2;
+            if names_end != next { return None; }
+            while p+3 <= names_end {
+                let t = b[p];
+                let len = be16(b,p+1)?;
+                p += 3;
+                if p+len > names_end { return None; }
+                if t == 0 && len > 1 {
+                    return Some((p, std::str::from_utf8(b.get(p..p+len)?).ok()?));
+                }
+                p += len;
+            }
+            return None;
+        }
+        p = next;
+    }
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode { Direct, Micro(usize), Combined }
+fn mode(n: u16) -> Result<Mode,String> {
+    match n { 0 => Ok(Mode::Direct), 2|4|8|16 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), _ => Err("Неизвестный режим TLS.".into()) }
+}
+fn record(header: &[u8], bytes: &[u8]) -> Vec<u8> {
+    let len = (bytes.len() as u16).to_be_bytes();
+    let mut out = vec![header[0],header[1],header[2],len[0],len[1]];
+    out.extend_from_slice(bytes);
+    out
+}
+fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
+    let original = || vec![b.to_vec()];
+    if m == Mode::Direct || b.len() > 16389 { return original(); }
+    let Some((pos, name)) = sni(b) else { return original(); };
+    if !name.eq_ignore_ascii_case(host) || !allowed(host) { return original(); }
+    let payload = &b[5..];
+    if let Mode::Micro(size) = m {
+        if media(host) {
+            return payload.chunks(size).map(|p| record(b,p)).collect();
+        }
+    }
+    // Same combined TLS record / first-byte write as Android for other target hosts.
+    let cut = pos + 1 - 5;
+    if cut == 0 || cut >= payload.len() { return original(); }
+    let first = record(b,&payload[..cut]);
+    vec![first[..1].to_vec(),first[1..].to_vec(),record(b,&payload[cut..])]
+}
+
+#[derive(Default)]
+struct Counters {
+    accepted: AtomicU64, connected: AtomicU64, split: AtomicU64,
+    writes: AtomicU64, errors: AtomicU64,
+    reason: StdMutex<String>,
+}
+impl Counters {
+    fn reason(&self, s: &str) { if let Ok(mut r)=self.reason.lock() { *r=s.into(); } }
+}
+#[derive(Serialize)]
+pub struct LabStatus {
+    active: bool, mode: u16, pac_url: String, proxy_address: String,
+    accepted: u64, connected: u64, split: u64, writes: u64, errors: u64, message: String,
+}
+struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16 }
+#[derive(Default)]
+pub struct LabState(Mutex<Option<Runtime>>);
+impl LabState {
+    pub async fn stop(&self) {
+        let mut state = self.0.lock().await;
+        if let Some(r) = state.as_mut() {
+            if !r.job.is_finished() {
+                r.stats.reason("Остановлено.");
+                r.job.abort();
+                let _ = (&mut r.job).await;
+            }
+        }
+    }
+}
+fn snapshot(r: Option<&Runtime>) -> LabStatus {
+    let load = |c: &AtomicU64| c.load(Ordering::Relaxed);
+    LabStatus {
+        active: r.is_some_and(|r| !r.job.is_finished()),
+        mode: r.map_or(4, |r|r.mode),
+        pac_url: format!("http://127.0.0.1:{PORT}/proxy.pac"),
+        proxy_address: format!("127.0.0.1:{PORT}"),
+        accepted: r.map_or(0,|r|load(&r.stats.accepted)),
+        connected: r.map_or(0,|r|load(&r.stats.connected)),
+        split: r.map_or(0,|r|load(&r.stats.split)),
+        writes: r.map_or(0,|r|load(&r.stats.writes)),
+        errors: r.map_or(0,|r|load(&r.stats.errors)),
+        message: r.and_then(|r|r.stats.reason.lock().ok().map(|s|s.clone())).unwrap_or("Не запущено.".into()),
+    }
+}
+
+fn pac() -> String {
+    let tests = HOSTS.iter().map(|d| format!("host === \"{d}\" || dnsDomainIs(host, \".{d}\")")).collect::<Vec<_>>().join(" || ");
+    format!("function FindProxyForURL(url, host) {{ host=host.toLowerCase(); if ({tests}) return \"PROXY 127.0.0.1:{PORT}\"; return \"DIRECT\"; }}")
+}
+fn authority(s: &str) -> Option<String> {
+    let (host, port) = s.rsplit_once(':')?;
+    let host = host.to_ascii_lowercase();
+    if port != "443" || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') || !allowed(&host) { return None; }
+    Some(host)
+}
+fn public_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(a) => {
+            let [x,y,_,_] = a.octets();
+            !(a.is_private() || a.is_loopback() || a.is_link_local() || a.is_multicast() || a.is_unspecified() ||
+                x == 0 || x >= 224 || (x == 100 && (64..=127).contains(&y)) || (x == 169 && y == 254))
+        },
+        std::net::IpAddr::V6(a) => {
+            if let Some(v4) = a.to_ipv4_mapped() { return public_ip(v4.into()); }
+            // Global unicast only. Do not connect to loopback/private/embedded LAN addresses.
+            (a.segments()[0] & 0xe000) == 0x2000
+        }
+    }
+}
+async fn read_head(s: &mut TcpStream) -> std::io::Result<String> {
+    let mut b = Vec::new();
+    while b.len() < 8192 {
+        b.push(s.read_u8().await?);
+        if b.ends_with(b"\r\n\r\n") { return String::from_utf8(b).map_err(|_| std::io::ErrorKind::InvalidData.into()); }
+    }
+    Err(std::io::ErrorKind::InvalidData.into())
+}
+async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters) -> std::io::Result<()> {
+    if m == Mode::Direct { return Ok(()); }
+    let first = src.read_u8().await?;
+    if first != 22 { return dst.write_all(&[first]).await; }
+    let mut header = [first,0,0,0,0];
+    src.read_exact(&mut header[1..]).await?;
+    let len = u16::from_be_bytes([header[3],header[4]]) as usize;
+    if header[1] != 3 || !(2..=16384).contains(&len) { return dst.write_all(&header).await; }
+    let mut b = header.to_vec();
+    b.resize(5+len,0);
+    src.read_exact(&mut b[5..]).await?;
+    let parts = plan(&b,host,m);
+    let modified = parts.len()>1;
+    for (i,p) in parts.iter().enumerate() {
+        // Combined SNI uses short pacing on distinct writes; micro uses valid TLS records.
+        if i>0 && (!media(host) || m == Mode::Combined) { tokio::time::sleep(Duration::from_millis(20)).await; }
+        dst.write_all(p).await?;
+        if modified { stats.writes.fetch_add(1,Ordering::Relaxed); }
+    }
+    if modified { stats.split.fetch_add(1,Ordering::Relaxed); }
+    Ok(())
+}
+async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io::Result<()> {
+    let head = timeout(Duration::from_secs(8),read_head(&mut client)).await??;
+    let mut fields = head.lines().next().unwrap_or("").split_whitespace();
+    let method = fields.next().unwrap_or("");
+    let target = fields.next().unwrap_or("");
+    if method == "GET" && target == "/proxy.pac" {
+        let body = pac();
+        let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
+        return client.write_all(reply.as_bytes()).await;
+    }
+    let Some(host) = (if method == "CONNECT" { authority(target) } else { None }) else {
+        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        return Ok(());
+    };
+    stats.accepted.fetch_add(1,Ordering::Relaxed);
+    let upstream = timeout(Duration::from_secs(12), async {
+        let addresses = tokio::net::lookup_host((host.as_str(),443)).await?;
+        let mut last = std::io::Error::new(std::io::ErrorKind::NotConnected,"No public upstream");
+        for addr in addresses.filter(|a|public_ip(a.ip())).take(8) {
+            match timeout(Duration::from_secs(3),TcpStream::connect(addr)).await {
+                Ok(Ok(stream)) => return Ok(stream),
+                Ok(Err(e)) => last=e,
+                Err(_) => last=std::io::ErrorKind::TimedOut.into(),
+            }
+        }
+        Err(last)
+    }).await;
+    let mut upstream = match upstream {
+        Ok(Ok(s)) => s,
+        _ => { client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?; return Err(std::io::ErrorKind::NotConnected.into()); }
+    };
+    upstream.set_nodelay(true)?;
+    client.set_nodelay(true)?;
+    stats.connected.fetch_add(1,Ordering::Relaxed);
+    client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats)).await??;
+    tokio::io::copy_bidirectional(&mut client,&mut upstream).await?;
+    Ok(())
+}
+
+async fn authorized(app: &AppHandle, expected: Option<&str>) -> Result<String,String> {
+    let account = crate::rnmd_id::rnmd_status(app.clone()).await?
+        .filter(|a|a.has_tgu_plus).ok_or("Требуется активная лицензия TGU+.")?;
+    if expected.is_some_and(|id| id != account.user_id.as_str()) { return Err("Аккаунт RNMD ID изменился.".into()); }
+    Ok(account.user_id)
+}
+#[tauri::command]
+pub async fn dpi_lab_status(app: AppHandle) -> LabStatus {
+    let state = app.state::<LabState>();
+    let r = state.0.lock().await;
+    snapshot(r.as_ref())
+}
+#[tauri::command]
+pub async fn dpi_lab_stop(app: AppHandle) -> LabStatus {
+    app.state::<LabState>().stop().await;
+    dpi_lab_status(app).await
+}
+#[tauri::command]
+pub async fn dpi_lab_start(app: AppHandle, strategy: u16) -> Result<LabStatus,String> {
+    let m = mode(strategy)?;
+    let state = app.state::<LabState>();
+    let mut r = state.0.lock().await;
+    if r.as_ref().is_some_and(|r|!r.job.is_finished()) { return Err("Сначала выключи текущий режим.".into()); }
+    let owner = authorized(&app,None).await?;
+    let listener = TcpListener::bind(("127.0.0.1",PORT)).await.map_err(|e|format!("Локальный порт {PORT}: {e}"))?;
+    let stats = Arc::new(Counters::default());
+    stats.reason("Локальный тестовый прокси запущен.");
+    let task_stats=stats.clone();
+    let task_app=app.clone();
+    let job=tokio::spawn(async move {
+        let mut sessions=JoinSet::new();
+        let mut check=interval(Duration::from_secs(60));
+        check.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        check.tick().await;
+        loop {
+            tokio::select! {
+                _ = check.tick() => {
+                    if !matches!(timeout(Duration::from_secs(25),authorized(&task_app,Some(&owner))).await,Ok(Ok(_))) {
+                        task_stats.reason("Остановлено: не удалось подтвердить TGU+.");
+                        break;
+                    }
+                }
+                _ = sessions.join_next(), if !sessions.is_empty() => {}
+                result = listener.accept() => match result {
+                    Ok((socket,_)) => {
+                        if sessions.len()>=MAX_SESSIONS { drop(socket); continue; }
+                        let s=task_stats.clone();
+                        sessions.spawn(async move {
+                            if handle(socket,m,s.clone()).await.is_err() { s.errors.fetch_add(1,Ordering::Relaxed); }
+                        });
+                    }
+                    Err(_) => { task_stats.reason("Ошибка локального слушателя."); break; }
+                }
+            }
+        }
+        sessions.shutdown().await;
+    });
+    *r=Some(Runtime{job,stats,mode:strategy});
+    Ok(snapshot(r.as_ref()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn hello(host: &str) -> Vec<u8> {
+        let mut body=vec![3,3]; body.extend([0u8;32]);
+        body.extend([0,0,2,0x13,1,1,0]);
+        let mut ext=vec![0,0];
+        let n=host.len();
+        ext.extend(((n+5) as u16).to_be_bytes());
+        ext.extend(((n+3) as u16).to_be_bytes());
+        ext.push(0); ext.extend((n as u16).to_be_bytes()); ext.extend(host.as_bytes());
+        body.extend((ext.len() as u16).to_be_bytes()); body.extend(ext);
+        let mut hs=vec![1,0,((body.len()>>8)&255) as u8,(body.len()&255) as u8]; hs.extend(body);
+        record(&[22,3,1],&hs)
+    }
+    #[test] fn micro_preserves_handshake() {
+        let h=hello("r1.googlevideo.com");
+        for size in [2,4,8,16] {
+            let p=plan(&h,"r1.googlevideo.com",Mode::Micro(size));
+            assert!(p.len()>1);
+            assert!(p.iter().all(|r|r.len()-5<=size && be16(r,3)==Some(r.len()-5)));
+            assert_eq!(p.iter().flat_map(|r|r[5..].iter().copied()).collect::<Vec<_>>(),h[5..]);
+        }
+    }
+    #[test] fn combined_preserves_handshake() {
+        let h=hello("discord.com"); let p=plan(&h,"discord.com",Mode::Combined);
+        assert_eq!(p.len(),3);
+        let first=[p[0].as_slice(),p[1].as_slice()].concat();
+        assert_eq!([&first[5..],&p[2][5..]].concat(),h[5..]);
+    }
+    #[test] fn reject_wrong_hosts_and_malformed() {
+        let h=hello("r1.googlevideo.com");
+        assert_eq!(plan(&h,"discord.com",Mode::Micro(4)),vec![h.clone()]);
+        for i in 0..h.len() { assert_eq!(plan(&h[..i],"r1.googlevideo.com",Mode::Micro(4)),vec![h[..i].to_vec()]); }
+        assert!(authority("googlevideo.com.evil.example:443").is_none());
+        assert!(authority("127.0.0.1:443").is_none());
+        assert!(authority("discord.com:80").is_none());
+        assert!(authority("DISCORD.COM:443").is_some());
+        assert!(!public_ip("192.168.1.1".parse().unwrap()));
+        assert!(!public_ip("::1".parse().unwrap()));
+    }
+}

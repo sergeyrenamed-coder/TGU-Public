@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Activity, Bookmark, ChevronRight, CircleHelp, ExternalLink, LayoutDashboard, LoaderCircle, Power, RefreshCw, Server, Settings, X, PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square } from "lucide-react";
 
 type Section = "overview" | "diagnostics" | "settings" | "account" | "about" | "dpi";
+type LabStatus = { active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string };
 type DpiProbe = { platform: string; status: string; windivert_dll_found: boolean; windivert_driver_found: boolean; driver_opened: boolean; resource_directory: string; win32_error: number | null; message: string };
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
 type RnmdOrder = { id: string; product_code: string; status: string; currency: string; amount_minor: number; created_at: string };
@@ -88,6 +89,24 @@ function App() {
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [dpiProbe, setDpiProbe] = useState<DpiProbe | null>(null);
   const [dpiBusy, setDpiBusy] = useState(false);
+  const [lab, setLab] = useState<LabStatus | null>(null);
+  const [strategy, setStrategy] = useState(4);
+  const [labBusy, setLabBusy] = useState(false);
+  const [labError, setLabError] = useState<string | null>(null);
+  useEffect(() => {
+    if (section !== "dpi") return;
+    let live = true;
+    const poll = async () => { try { const s = await invoke<LabStatus>("dpi_lab_status"); if (live) setLab(s); } catch {} };
+    void poll();
+    const timer = window.setInterval(() => void poll(), 1500);
+    return () => { live = false; window.clearInterval(timer); };
+  }, [section]);
+  async function toggleLab() {
+    setLabBusy(true); setLabError(null);
+    try { setLab(await (lab?.active ? invoke<LabStatus>("dpi_lab_stop") : invoke<LabStatus>("dpi_lab_start", { strategy }))); }
+    catch (error) { setLabError(String(error)); }
+    finally { setLabBusy(false); }
+  }
   const [dpiError, setDpiError] = useState<string | null>(null);
   async function runDpiProbe() {
     setDpiBusy(true); setDpiError(null); setDpiProbe(null);
@@ -351,13 +370,21 @@ function App() {
             <button className="direct-apply" disabled={!status.engine_ready} onClick={() => void applyProxyToTelegram()}><ExternalLink size={16}/><span>Применить в Telegram</span><ChevronRight size={16}/></button>
           </section>
         </> : section === "dpi" ? <>
-          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Этап 1 — проверка WinDivert 2.2.2. Без перехвата трафика.</p></div></div>
+          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Этап 2 — локальный потоковый тест TLS. WinDivert остаётся отдельной диагностикой.</p></div></div>
           <section className="direct-card">
             <div className="direct-heading"><div className="status-main"><div className={dpiProbe?.driver_opened ? "direct-symbol on" : "direct-symbol"}><Activity size={27}/></div><div><h2>{dpiProbe?.driver_opened ? "Драйвер доступен" : "Проверка драйвера"}</h2><p>Windows x64 · WinDivert</p></div></div>
             <button type="button" className="button primary" disabled={dpiBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void runDpiProbe()}>{dpiBusy ? "Проверка…" : "Проверить"}</button></div>
             {dpiProbe && <><dl className="direct-details"><div><dt>WinDivert.dll</dt><dd>{dpiProbe.windivert_dll_found ? "OK" : "Нет"}</dd></div><div><dt>WinDivert64.sys</dt><dd>{dpiProbe.windivert_driver_found ? "OK" : "Нет"}</dd></div><div><dt>Open / Close</dt><dd>{dpiProbe.driver_opened ? "OK" : "FAIL"}</dd></div><div><dt>Win32 error</dt><dd>{dpiProbe.win32_error ?? "—"}</dd></div></dl><p>{dpiProbe.message}</p><small>{dpiProbe.resource_directory}</small></>}
             {dpiError && <p role="alert">{dpiError}</p>}
-            <p>Это диагностика, а не обход блокировок. Telegram Direct работает отдельно.</p>
+            <p>Проверка WinDivert не меняет трафик. Telegram Direct работает отдельно.</p>
+          </section>
+          <section className="panel settings-panel">
+            <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
+            <label className="form-field"><span>Стратегия (Discord и остальные целевые TLS: Combined SNI)</span><select disabled={lab?.active || labBusy} value={strategy} onChange={e => setStrategy(Number(e.target.value))}><option value={0}>Direct (контроль)</option>{[2,4,8,16].map(n => <option key={n} value={n}>TLS Micro {n} B · GoogleVideo</option>)}<option value={104}>Combined SNI · все целевые домены</option></select></label>
+            <p>Chrome / Edge: отдельный тестовый профиль, PAC URL <code>http://127.0.0.1:18439/proxy.pac</code>, отключи QUIC в этом профиле. Команда запуска — в WINDOWS_DPI_LAB.md внутри архива.</p>
+            <p>Не изменяет системный прокси. Discord Web — через тестовый браузер. Нативный Discord и UDP пока не поддерживаются.</p>
+            {lab && <><dl className="direct-details"><div><dt>CONNECT</dt><dd>{lab.accepted}</dd></div><div><dt>Upstream</dt><dd>{lab.connected}</dd></div><div><dt>TLS split</dt><dd>{lab.split}</dd></div><div><dt>Записей в сокет</dt><dd>{lab.writes}</dd></div><div><dt>Ошибки</dt><dd>{lab.errors}</dd></div></dl><p>{lab.message}</p></>}
+            {labError && <p role="alert">{labError}</p>}
           </section>
         </> : section === "settings" ? <>
           <div className="page-heading"><h1>Настройки</h1><button className="button primary" disabled={!desktopSettings || settingsSaving} onClick={() => void saveDesktopSettings()}>Сохранить</button></div>

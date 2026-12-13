@@ -6,7 +6,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
+// Serialize session refresh and storage operations across UI and lab worker.
+static AUTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 use tauri_plugin_opener::OpenerExt;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
 use url::Url;
@@ -281,6 +283,8 @@ pub async fn rnmd_login(app: AppHandle) -> Result<Account, String> {
     app.opener().open_url(url.as_str(), None::<&str>)
         .map_err(|_| "Не удалось открыть браузер для RNMD ID.".to_string())?;
     let code = read_callback(listener, state).await?;
+    app.state::<crate::dpi_lab::LabState>().stop().await;
+    let _guard = AUTH_LOCK.lock().await;
     let session = exchange_code(&code, &verifier).await?;
     let account = get_account(&session).await?;
     save_session(&app, &session)?;
@@ -289,12 +293,15 @@ pub async fn rnmd_login(app: AppHandle) -> Result<Account, String> {
 
 #[tauri::command]
 pub async fn rnmd_status(app: AppHandle) -> Result<Option<Account>, String> {
+    let _guard = AUTH_LOCK.lock().await;
     let Some(session) = active_session(&app).await? else { return Ok(None) };
     get_account(&session).await.map(Some)
 }
 
 #[tauri::command]
 pub async fn rnmd_logout(app: AppHandle) -> Result<(), String> {
+    app.state::<crate::dpi_lab::LabState>().stop().await;
+    let _guard = AUTH_LOCK.lock().await;
     let session = load_session(&app)?;
     delete_session(&app)?; // Clear local tokens even if network logout fails.
     if let Some(session) = session {
