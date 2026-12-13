@@ -28,7 +28,8 @@ pub fn run() {
             engine::engine_open_in_telegram_if_needed,
             rnmd_id::rnmd_login,
             rnmd_id::rnmd_status,
-            rnmd_id::rnmd_logout
+            rnmd_id::rnmd_logout,
+            dpi::dpi_probe
         ])
         .run(tauri::generate_context!())
         .expect("error while running TGU Desktop");

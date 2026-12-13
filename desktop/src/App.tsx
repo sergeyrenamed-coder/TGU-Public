@@ -4,7 +4,8 @@ import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Activity, Bookmark, ChevronRight, CircleHelp, ExternalLink, LayoutDashboard, LoaderCircle, Power, RefreshCw, Server, Settings, X, PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square } from "lucide-react";
 
-type Section = "overview" | "diagnostics" | "settings" | "account" | "about";
+type Section = "overview" | "diagnostics" | "settings" | "account" | "about" | "dpi";
+type DpiProbe = { platform: string; status: string; windivert_dll_found: boolean; windivert_driver_found: boolean; driver_opened: boolean; resource_directory: string; win32_error: number | null; message: string };
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
 type RnmdOrder = { id: string; product_code: string; status: string; currency: string; amount_minor: number; created_at: string };
 type RnmdAccount = { user_id: string; display_name: string; telegram_username: string | null; avatar_url: string | null; devices: RnmdDevice[]; orders: RnmdOrder[]; has_tgu_plus: boolean };
@@ -85,6 +86,22 @@ function App() {
   const [appVersion, setAppVersion] = useState("0.4.3");
   const [rnmdAccount, setRnmdAccount] = useState<RnmdAccount | null>(null);
   const [rnmdBusy, setRnmdBusy] = useState(false);
+  const [dpiProbe, setDpiProbe] = useState<DpiProbe | null>(null);
+  const [dpiBusy, setDpiBusy] = useState(false);
+  const [dpiError, setDpiError] = useState<string | null>(null);
+  async function runDpiProbe() {
+    setDpiBusy(true); setDpiError(null); setDpiProbe(null);
+    try { setDpiProbe(await invoke<DpiProbe>("dpi_probe")); }
+    catch (error) { setDpiError(String(error)); }
+    finally { setDpiBusy(false); }
+  }
+  useEffect(() => {
+    if (!rnmdAccount?.has_tgu_plus) {
+      setDpiProbe(null);
+      setDpiError(null);
+      if (section === "dpi") setSection("overview");
+    }
+  }, [rnmdAccount?.has_tgu_plus, section]);
   const [rnmdLoading, setRnmdLoading] = useState(true);
   const [rnmdError, setRnmdError] = useState<string | null>(null);
   const [status, setStatus] = useState<EngineStatus>(initialStatus);
@@ -273,7 +290,7 @@ function App() {
     const timer = window.setInterval(() => void refreshStatus(), 2500);
     return () => window.clearInterval(timer);
   }, []);
-  const title = nav.find(item => item.id === section)?.label ?? (section === "settings" ? "Настройки" : section === "account" ? "RNMD ID" : "О программе");
+  const title = nav.find(item => item.id === section)?.label ?? (section === "dpi" ? "DPI Lab" : section === "settings" ? "Настройки" : section === "account" ? "RNMD ID" : "О программе");
   return <div className="desktop-frame">
     <header className="window-titlebar" role="banner">
       <div className="titlebar-drag" data-tauri-drag-region aria-label="Переместить окно TGU Desktop">
@@ -300,7 +317,7 @@ function App() {
         title={!sidebarExpanded ? item.label : undefined} aria-label={item.label}
         aria-current={section === item.id ? "page" : undefined}
         className={section === item.id ? "nav-item active" : "nav-item"}
-        onClick={() => setSection(item.id)}><Icon className="nav-icon" size={19} strokeWidth={1.8}/><span className="nav-text">{item.label}</span></button>; })}</nav>
+        onClick={() => setSection(item.id)}><Icon className="nav-icon" size={19} strokeWidth={1.8}/><span className="nav-text">{item.label}</span></button>; })}{rnmdAccount?.has_tgu_plus && <button type="button" className={section === "dpi" ? "nav-item active" : "nav-item"} title="DPI Lab" aria-label="DPI Lab" onClick={() => setSection("dpi")}><Activity className="nav-icon" size={19}/><span className="nav-text">DPI Lab</span></button>}</nav>
       <div className="sidebar-bottom">
         <button type="button" title={!sidebarExpanded ? "RNMD ID" : undefined} aria-label="RNMD ID" className={section === "account" ? "nav-item active" : "nav-item"} onClick={() => setSection("account")}>
           <UserRound className="nav-icon" size={19}/><span className="nav-text">{rnmdAccount?.display_name || "RNMD ID"}</span></button>
@@ -332,6 +349,15 @@ function App() {
             {status.last_error && <div className="proxy-unsupported">{status.last_error}</div>}
             {!backendAvailable && <div className="proxy-unsupported">Движок недоступен.</div>}
             <button className="direct-apply" disabled={!status.engine_ready} onClick={() => void applyProxyToTelegram()}><ExternalLink size={16}/><span>Применить в Telegram</span><ChevronRight size={16}/></button>
+          </section>
+        </> : section === "dpi" ? <>
+          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Этап 1 — проверка WinDivert 2.2.2. Без перехвата трафика.</p></div></div>
+          <section className="direct-card">
+            <div className="direct-heading"><div className="status-main"><div className={dpiProbe?.driver_opened ? "direct-symbol on" : "direct-symbol"}><Activity size={27}/></div><div><h2>{dpiProbe?.driver_opened ? "Драйвер доступен" : "Проверка драйвера"}</h2><p>Windows x64 · WinDivert</p></div></div>
+            <button type="button" className="button primary" disabled={dpiBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void runDpiProbe()}>{dpiBusy ? "Проверка…" : "Проверить"}</button></div>
+            {dpiProbe && <><dl className="direct-details"><div><dt>WinDivert.dll</dt><dd>{dpiProbe.windivert_dll_found ? "OK" : "Нет"}</dd></div><div><dt>WinDivert64.sys</dt><dd>{dpiProbe.windivert_driver_found ? "OK" : "Нет"}</dd></div><div><dt>Open / Close</dt><dd>{dpiProbe.driver_opened ? "OK" : "FAIL"}</dd></div><div><dt>Win32 error</dt><dd>{dpiProbe.win32_error ?? "—"}</dd></div></dl><p>{dpiProbe.message}</p><small>{dpiProbe.resource_directory}</small></>}
+            {dpiError && <p role="alert">{dpiError}</p>}
+            <p>Это диагностика, а не обход блокировок. Telegram Direct работает отдельно.</p>
           </section>
         </> : section === "settings" ? <>
           <div className="page-heading"><h1>Настройки</h1><button className="button primary" disabled={!desktopSettings || settingsSaving} onClick={() => void saveDesktopSettings()}>Сохранить</button></div>
