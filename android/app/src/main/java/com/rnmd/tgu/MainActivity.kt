@@ -110,6 +110,7 @@ private val TguAmber = Color(0xFFD4D4D4)
 class MainActivity : ComponentActivity() {
     private lateinit var rnmdClient: SupabaseClient
     private val accountScreenRequested = mutableStateOf(false)
+    private val resumeCounter = mutableStateOf(0)
     private val authJob = SupervisorJob()
     private val authScope = CoroutineScope(Dispatchers.Main.immediate + authJob)
 
@@ -119,7 +120,12 @@ class MainActivity : ComponentActivity() {
         handleAuthRedirect(intent)
         window.statusBarColor = android.graphics.Color.rgb(9, 9, 9)
         window.navigationBarColor = android.graphics.Color.rgb(9, 9, 9)
-        setContent { TguTheme { TguScreen(rnmdClient, accountScreenRequested.value) } }
+        setContent { TguTheme { TguScreen(rnmdClient, accountScreenRequested.value, resumeCounter.value) } }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        resumeCounter.value++
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -200,7 +206,7 @@ private fun TguTheme(content: @Composable () -> Unit) {
 private enum class TguPage { HOME, DIAGNOSTICS, ACCOUNT, SETTINGS, DPI }
 
 @Composable
-private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
+private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean, resumeCounter: Int) {
     var page by remember { mutableStateOf(if (openAccount) TguPage.ACCOUNT else TguPage.HOME) }
     LaunchedEffect(openAccount) { if (openAccount) page = TguPage.ACCOUNT }
     val context = LocalContext.current
@@ -209,22 +215,39 @@ private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
     val userId = session?.user?.id
     val token = session?.accessToken
     val repository = remember { RnmdAccountRepository(context.applicationContext) }
-    var hasPlus by remember(userId, token) { mutableStateOf(false) }
-    LaunchedEffect(userId, token) {
+    // A missing result is NOT a Free entitlement. Keep a single result for all screens,
+    // scoped to the current account, not to an individual composable or access token.
+    var hasPlus by remember(userId) { mutableStateOf<Boolean?>(null) }
+    var licenseError by remember(userId) { mutableStateOf(false) }
+    var licenseRefresh by remember { mutableStateOf(0) }
+    LaunchedEffect(userId, token, resumeCounter, licenseRefresh) {
         if (userId.isNullOrBlank() || token.isNullOrBlank()) return@LaunchedEffect
+        var registered = false
         while (true) {
-            hasPlus = try {
-                withContext(Dispatchers.IO) { repository.hasTguPlus(token, userId) }
+            try {
+                val result = withContext(Dispatchers.IO) {
+                    if (!registered) {
+                        repository.registerCurrentDevice(token, BuildConfig.VERSION_NAME)
+                    }
+                    repository.hasTguPlus(token, userId)
+                }
+                registered = true
+                hasPlus = result
+                licenseError = false
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }
-              catch (_: Exception) { false }
-            delay(30_000)
+              catch (_: Exception) {
+                registered = false
+                hasPlus = null
+                licenseError = true
+            }
+            delay(if (licenseError) 5_000L else 30_000L)
         }
     }
-    val dpiPage = page == TguPage.DPI && hasPlus
+    val dpiPage = page == TguPage.DPI && hasPlus == true
     Column(Modifier.fillMaxSize().background(TguBackground)) {
         Box(Modifier.weight(1f)) {
             when (page) {
-                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS }, onDpi = if (hasPlus) ({ page = TguPage.DPI }) else null)
+                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS }, onDpi = if (hasPlus == true) ({ page = TguPage.DPI }) else null)
                 TguPage.DPI -> if (dpiPage) Column(Modifier.fillMaxSize()) {
                     ScreenHeader("DPI", "TGU+", onBack = { page = TguPage.HOME })
                     DpiScreen()
@@ -235,7 +258,9 @@ private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
                 }
                 TguPage.ACCOUNT -> Column(Modifier.fillMaxSize()) {
                     ScreenHeader("RNMD ID", "")
-                    AccountScreen(onSettings = { page = TguPage.SETTINGS }, supabase = rnmdClient)
+                    AccountScreen(onSettings = { page = TguPage.SETTINGS }, supabase = rnmdClient,
+                        hasPlus = hasPlus, licenseError = licenseError,
+                        onRefreshLicense = { licenseRefresh++ })
                 }
                 TguPage.SETTINGS -> Column(Modifier.fillMaxSize()) {
                     ScreenHeader("Настройки", "", onBack = { page = TguPage.HOME })
@@ -538,6 +563,9 @@ private fun ConnectionPowerControl(
 private fun AccountScreen(
     onSettings: () -> Unit,
     supabase: SupabaseClient,
+    hasPlus: Boolean?,
+    licenseError: Boolean,
+    onRefreshLicense: () -> Unit,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -546,7 +574,7 @@ private fun AccountScreen(
     val repository = remember { RnmdAccountRepository(context.applicationContext) }
     val currentDeviceKey = remember { repository.getOrCreateDeviceKey() }
 
-    var snapshot by remember { mutableStateOf<RnmdAccountSnapshot?>(null) }
+    var snapshot by remember(session?.user?.id) { mutableStateOf<RnmdAccountSnapshot?>(null) }
     var loading by remember { mutableStateOf(false) }
     var loginBusy by remember { mutableStateOf(false) }
     var busyDeviceId by remember { mutableStateOf<String?>(null) }
@@ -555,7 +583,7 @@ private fun AccountScreen(
     var appLinkTrouble by remember { mutableStateOf(false) }
     var refreshCounter by remember { mutableStateOf(0) }
 
-    LaunchedEffect(session?.accessToken, session?.user?.id, refreshCounter) {
+    LaunchedEffect(session?.accessToken, session?.user?.id, refreshCounter, hasPlus != null) {
         val currentSession = session
         val userId = currentSession?.user?.id
         if (currentSession == null || userId.isNullOrBlank()) {
@@ -564,14 +592,19 @@ private fun AccountScreen(
             return@LaunchedEffect
         }
 
+        // Wait for root session registration/entitlement verification before reading RLS-protected data.
+        if (hasPlus == null) {
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         errorMessage = null
         try {
             snapshot = withContext(Dispatchers.IO) {
-                repository.registerCurrentDevice(currentSession.accessToken, BuildConfig.VERSION_NAME)
                 repository.loadAccount(currentSession.accessToken, userId)
             }
-        } catch (_: Exception) {
+        } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+          catch (_: Exception) {
             errorMessage = "Не удалось загрузить аккаунт. Проверь подключение и попробуй обновить данные."
         } finally {
             loading = false
@@ -603,7 +636,13 @@ private fun AccountScreen(
                     if (authStatus is SessionStatus.RefreshFailure) {
                         Text("Сессия истекла или не обновилась. Войди снова.", color = TguMuted, fontSize = 10.sp)
                     }
-                    errorMessage?.let { Text(it, color = TguRed, fontSize = 10.sp, lineHeight = 15.sp) }
+                    if (licenseError) {
+                    AccountPanel {
+                        Text("Проверка лицензии недоступна", color = TguText, fontSize = 12.sp)
+                        TextButton(onClick = onRefreshLicense) { Text("ПОВТОРИТЬ", color = TguText) }
+                    }
+                }
+                errorMessage?.let { Text(it, color = TguRed, fontSize = 10.sp, lineHeight = 15.sp) }
                     if (appLinkTrouble) {
                         OutlinedButton(
                             onClick = {
@@ -669,7 +708,11 @@ private fun AccountScreen(
                     ?: "Пользователь RNMD"
                 val username = profile?.telegramUsername?.let { "@$it" } ?: "Telegram username не указан"
                 val shortId = session.user?.id?.take(8)?.uppercase() ?: "—"
-                val hasPlus = snapshot?.hasTguPlus == true
+                val licenseLabel = when (hasPlus) {
+                    true -> "TGU+"
+                    false -> "FREE"
+                    null -> if (licenseError) "НЕТ СВЯЗИ" else "ПРОВЕРКА…"
+                }
 
                 AccountPanel {
                     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -678,13 +721,17 @@ private fun AccountScreen(
                             Text(displayName, color = TguText, fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
                             Text(username, color = TguMuted, fontSize = 11.sp)
                         }
-                        Text(if (hasPlus) "TGU+" else "FREE", color = TguText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        Text(licenseLabel, color = TguText, fontSize = 10.sp, fontWeight = FontWeight.Bold)
                     }
                     Box(Modifier.fillMaxWidth().height(1.dp).background(TguStroke))
                     Text("RNMD ID", color = TguMuted, fontSize = 9.sp)
                     Text(shortId, color = TguText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        if (hasPlus) "Лицензия TGU+ активна." else "К аккаунту привязан TGU Free. DPI доступен с активной лицензией TGU+.",
+                        when (hasPlus) {
+                            true -> "Лицензия TGU+ активна."
+                            false -> "К аккаунту привязан TGU Free. DPI доступен с активной лицензией TGU+."
+                            null -> if (licenseError) "Не удалось подтвердить лицензию. Повторяем проверку." else "Проверяем лицензию RNMD ID…"
+                        },
                         color = TguMuted,
                         fontSize = 10.sp,
                         lineHeight = 15.sp,
@@ -704,7 +751,7 @@ private fun AccountScreen(
                         Text("Не удалось синхронизировать RNMD ID", color = TguText, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                         Text(it, color = TguMuted, fontSize = 10.sp)
                         OutlinedButton(
-                            onClick = { refreshCounter += 1 },
+                            onClick = { onRefreshLicense(); refreshCounter += 1 },
                             modifier = Modifier.fillMaxWidth(),
                             shape = RoundedCornerShape(10.dp),
                         ) {
