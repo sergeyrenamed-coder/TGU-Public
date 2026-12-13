@@ -5,7 +5,8 @@ internal class AdaptivePolicy(
     private val restore: (String) -> Int? = { null },
     private val persist: (String, Int) -> Unit = { _, _ -> },
     private val forget: (String) -> Unit = {},
-    private val initialMediaMode: Int? = null
+    private val initialMediaMode: Int? = null,
+    private val stableMicro: Boolean = false
 ) {
     data class Trial(val group: String, val mode: Int, val generation: Long, val threshold: Long)
     private data class State(
@@ -28,7 +29,9 @@ internal class AdaptivePolicy(
     }
     private fun create(group: String): State {
         val mediaModes = listOf(104, 105, 106, 102, 103, 101, 0)
-        val modes = if (group == "media") {
+        val modes = if (stableMicro) {
+            if (group == "media") listOf(316, 315, 317, 318) else listOf(104)
+        } else if (group == "media") {
             if (initialMediaMode != null && initialMediaMode in mediaModes)
                 listOf(initialMediaMode) + mediaModes.filter { it != initialMediaMode }
             else mediaModes
@@ -50,12 +53,13 @@ internal class AdaptivePolicy(
         val group = group(host) ?: return null
         val s = states.getOrPut(group) { create(group) }
         // Explore media in small batches until substantial downstream bytes are observed.
-        if (group == "media" && !s.confirmed && s.trials >= if (s.hinted) 8 else 3) advance(group, s)
+        if (!stableMicro && group == "media" && !s.confirmed && s.trials >= if (s.hinted) 8 else 3) advance(group, s)
         s.trials++
         return Trial(group, s.modes[s.index], s.generation, if (group == "media") 262144L else 8192L)
     }
     // TLS-only evidence is provisional: do not persist or mark a video transfer as confirmed.
     @Synchronized fun preferMediaFromProbe(mode: Int): Boolean {
+        if (stableMicro) return false
         val s = states.getOrPut("media") { create("media") }
         if (s.confirmed || mode !in s.modes) return false
         s.index = s.modes.indexOf(mode)
@@ -85,12 +89,14 @@ internal class AdaptivePolicy(
         val s = states[t.group] ?: return
         if (s.generation != t.generation || s.modes[s.index] != t.mode) return
         s.failures++
-        if (s.failures >= if (s.hinted) 4 else 2) advance(t.group, s)
+        if (s.modes.size > 1 && s.failures >= if (s.hinted) 4 else 2) advance(t.group, s)
     }
     @Synchronized fun summary(): String = if (states.isEmpty()) "ожидание TLS" else states.entries.joinToString(" | ") { (g, s) ->
         val mode = when (s.modes[s.index]) {
             104 -> "Combined"; 105 -> "Media TCP"; 106 -> "Media TLS"
-            102 -> "TCP SNI"; 103 -> "TLS SNI"; 101 -> "TCP 1"; else -> "Control"
+            102 -> "TCP SNI"; 103 -> "TLS SNI"; 101 -> "TCP 1"
+            315 -> "TLS Micro 2 B"; 316 -> "TLS Micro 4 B"; 317 -> "TLS Micro 8 B"; 318 -> "TLS Micro 16 B"
+            else -> "Control"
         }
         "$g: $mode" + if (s.confirmed) " ✓" else if (s.hinted) " TLS hint (~${s.trials})" else " (~${s.trials})"
     }

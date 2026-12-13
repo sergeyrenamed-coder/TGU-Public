@@ -28,8 +28,8 @@ android {
         // Experimental TUN adapter requires Android 10+.
         minSdk = 29
         targetSdk = 36
-        versionCode = 27
-        versionName = "0.9.8"
+        versionCode = 28
+        versionName = "0.9.9"
         buildConfigField("String", "TGU_COMMUNITY_API_BASE_URL", "\"$tguCommunityApiBaseUrl\"")
     }
 

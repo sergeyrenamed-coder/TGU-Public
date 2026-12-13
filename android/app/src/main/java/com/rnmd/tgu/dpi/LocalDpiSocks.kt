@@ -224,7 +224,7 @@ internal class LocalDpiSocks(
                     probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                     continue
                 }
-                val mode = if (splitOffset == 200 || nativeMode(splitOffset) || splitOffset == 303 || TlsRecordSplit.isMicroMode(splitOffset)) { if (host == "example.com") 0 else 104 } else splitOffset
+                val mode = if (splitOffset == 320 || splitOffset == 200 || nativeMode(splitOffset) || splitOffset == 303 || TlsRecordSplit.isMicroMode(splitOffset)) { if (host == "example.com") 0 else 104 } else splitOffset
                 results[host] = "${probeHttp(host, address, null, false)} / проверка…"
                 probe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" })
                 if (closed) break
@@ -240,7 +240,8 @@ internal class LocalDpiSocks(
         if (closed || !mediaProbeStarted.compareAndSet(false, true)) return
         workers.execute {
             val results = linkedMapOf<String, String>()
-            val modes = if (TlsRecordSplit.isMicroMode(splitOffset)) listOf("Direct" to null,
+            val modes = if (splitOffset == 320) listOf("Direct" to null, "TLS Micro 4 B" to 316)
+            else if (TlsRecordSplit.isMicroMode(splitOffset)) listOf("Direct" to null,
                 "Media TLS" to 106, "Long ClientHello" to 303,
                 (TlsRecordSplit.microLabel(splitOffset) ?: "Micro") to splitOffset)
             else if (splitOffset == 303) listOf("Direct" to null, "Media TLS" to 106,
@@ -255,7 +256,7 @@ internal class LocalDpiSocks(
                 mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: проверка…")
                 val first = probeHttp(host, address, mode, true)
                 results[label] = first
-                if (!closed && !hintApplied && adaptive != null && mode != null && mode != 107 && first.startsWith("TLS OK")) {
+                if (!closed && splitOffset != 320 && !hintApplied && adaptive != null && mode != null && mode != 107 && first.startsWith("TLS OK")) {
                     mediaProbe.set(results.entries.joinToString("\n") { "${it.key}: ${it.value}" } + "\n$label: повторная проверка…")
                     val second = probeHttp(host, address, mode, true)
                     results[label] = "$first / $second"
@@ -437,7 +438,7 @@ internal class LocalDpiSocks(
                         }, selectMode = if (learning != null) { host ->
                             val chosen = learning.choose(host)
                             trial.set(chosen)
-                            chosen?.mode ?: 0
+                            chosen?.mode ?: if (splitOffset == 320) 104 else 0
                         } else null) { if (diagnosticMode == null) splits.incrementAndGet() }
                     if (trial.get() != null || isMedia.get()) helloSentAt.set(System.nanoTime())
                     copyCounted(input, target, countedUp) {
@@ -467,7 +468,7 @@ internal class LocalDpiSocks(
                         // Report a stalled low-volume media connection once, without replaying it.
                         val downAt = lastDownAt.get()
                         val upAt = lastUpAt.get()
-                        if (t?.group == "media" && sent > 0 && total in 1 until t.threshold &&
+                        if (splitOffset != 320 && t?.group == "media" && sent > 0 && total in 1 until t.threshold &&
                             now - maxOf(sent, downAt, upAt) >= 18_000_000_000L &&
                             upAt > downAt && !clientEnded.get() &&
                             outcomeReported.compareAndSet(false, true)) {

@@ -108,16 +108,19 @@ class RnmdAccountRepository(context: Context) {
             )
         }
 
-        val entitlements = getArray(
-            accessToken,
-            "/rest/v1/entitlements?select=product_code,expires_at&user_id=eq.$userId&status=eq.active&limit=50",
-        )
-        val hasTguPlus = entitlements.toList().any { item ->
-            item.stringOrNull("product_code") == "TGU_PLUS_LIFETIME" &&
-                (item.stringOrNull("expires_at") == null || !isExpired(item.stringOrNull("expires_at")))
-        }
+        return RnmdAccountSnapshot(profile, devices, orders, hasTguPlus(accessToken, userId))
+    }
 
-        return RnmdAccountSnapshot(profile, devices, orders, hasTguPlus)
+    // Read the existing server entitlement, never a local premium flag.
+    fun hasTguPlus(accessToken: String, userId: String): Boolean {
+        requireUuid(userId)
+        val entitlements = getArray(accessToken,
+            "/rest/v1/entitlements?select=product_code,expires_at&user_id=eq.$userId&status=eq.active&product_code=eq.TGU_PLUS_LIFETIME&limit=50")
+        return entitlements.toList().any { item ->
+            item.stringOrNull("product_code") == "TGU_PLUS_LIFETIME" &&
+                item.has("expires_at") &&
+                (item.isNull("expires_at") || !isExpired(item.stringOrNull("expires_at")))
+        }
     }
 
     fun registerCurrentDevice(accessToken: String, appVersion: String) {
@@ -192,10 +195,10 @@ class RnmdAccountRepository(context: Context) {
     }
 
     private fun isExpired(value: String?): Boolean {
-        if (value.isNullOrBlank()) return false
+        if (value.isNullOrBlank()) return true
         return runCatching {
-            java.time.Instant.parse(value).isBefore(java.time.Instant.now())
-        }.getOrDefault(false)
+            !java.time.Instant.parse(value).isAfter(java.time.Instant.now())
+        }.getOrDefault(true)
     }
 
     private companion object {

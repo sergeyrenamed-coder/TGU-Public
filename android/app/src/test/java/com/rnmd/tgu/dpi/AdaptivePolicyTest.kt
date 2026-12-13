@@ -4,6 +4,24 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AdaptivePolicyTest {
+    @Test fun stableStartsAtFourBytesAndOnlyRotatesOnFailure() {
+        val p = AdaptivePolicy(stableMicro = true)
+        val t = p.choose("rr1.googlevideo.com")!!
+        assertEquals(316, t.mode)
+        repeat(20) { assertEquals(316, p.choose("rr2.googlevideo.com")!!.mode) }
+        assertEquals(104, p.choose("discord.com")!!.mode)
+        assertFalse(p.preferMediaFromProbe(315))
+        p.failure(t); assertEquals(316, p.choose("rr1.googlevideo.com")!!.mode)
+        p.failure(t); assertEquals(315, p.choose("rr1.googlevideo.com")!!.mode)
+        for (expected in listOf(317, 318, 316)) {
+            val current = p.choose("rr1.googlevideo.com")!!
+            p.failure(current); p.failure(current)
+            assertEquals(expected, p.choose("rr1.googlevideo.com")!!.mode)
+        }
+        val discord = p.choose("discord.com")!!
+        repeat(5) { p.failure(discord) }
+        assertEquals(104, p.choose("discord.com")!!.mode)
+    }
     @Test fun startsWithCombinedAndIsolatesServiceGroups() {
         val p = AdaptivePolicy()
         val discord = p.choose("gateway.discord.gg")!!

@@ -14,6 +14,11 @@ import android.os.Handler
 import android.os.Looper
 import android.os.ParcelFileDescriptor
 import hev.htproxy.TProxyService
+import com.rnmd.tgu.account.RnmdAccountRepository
+import com.rnmd.tgu.account.RnmdIdClient
+import io.github.jan.supabase.auth.auth
+import io.github.jan.supabase.auth.status.SessionStatus
+import kotlinx.coroutines.*
 
 class DpiVpnService : VpnService() {
     companion object {
@@ -31,9 +36,30 @@ class DpiVpnService : VpnService() {
     private var nativeStarted = false
     private var ipv6Enabled = true
     private var boundNetwork: android.net.Network? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private var licenseJob: Job? = null
+    private var licensedUser: String? = null
+    private fun session() = (RnmdIdClient.get(applicationContext).auth.sessionStatus.value
+        as? SessionStatus.Authenticated)?.session
+
+    private suspend fun verifyPlus(expectedUser: String): Boolean {
+        val current = session() ?: return false
+        if (current.user?.id != expectedUser) return false
+        val allowed = try {
+            withContext(Dispatchers.IO) {
+                RnmdAccountRepository(applicationContext).hasTguPlus(current.accessToken, expectedUser)
+            }
+        } catch (e: CancellationException) { throw e }
+          catch (_: Exception) { false }
+        return allowed && session()?.user?.id == expectedUser
+    }
     private val tick = object : Runnable {
         override fun run() {
             val socks = proxy ?: return
+            if (licensedUser == null || session()?.user?.id != licensedUser) {
+                finish("DPI отключён: требуется активная лицензия TGU+.")
+                return
+            }
             val connectivity = getSystemService(ConnectivityManager::class.java)
             val caps = boundNetwork?.let { connectivity.getNetworkCapabilities(it) }
             if (caps == null || !caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) ||
@@ -73,36 +99,50 @@ class DpiVpnService : VpnService() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action != START) { finish(); return START_NOT_STICKY }
-        if (tun != null) return START_NOT_STICKY
+        if (tun != null || licenseJob?.isActive == true) return START_NOT_STICKY
         try {
             val manager = getSystemService(NotificationManager::class.java)
             manager.createNotificationChannel(NotificationChannel(CHANNEL, "TGU DPI", NotificationManager.IMPORTANCE_LOW))
             val stop = PendingIntent.getService(this, 42, Intent(this, DpiVpnService::class.java).setAction(STOP),
                 PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
             val notification = Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.stat_sys_warning)
-                .setContentTitle("TGU DPI Lab").setContentText("Локальная обработка выбранных приложений")
+                .setContentTitle("TGU DPI").setContentText("Локальная обработка выбранных приложений")
                 .setOngoing(true).addAction(Notification.Action.Builder(null, "Выключить", stop).build()).build()
             if (Build.VERSION.SDK_INT >= 34) startForeground(NOTIFICATION, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
             else startForeground(NOTIFICATION, notification)
-            DpiRuntime.set(DpiStatus("Запуск…", busy = true))
+            DpiRuntime.set(DpiStatus("Проверка TGU+…", busy = true))
             val apps = intent.getStringArrayListExtra(APPS).orEmpty().filter { it in DpiRuntime.apps }
             require(apps.isNotEmpty()) { "Выбери приложения" }
-            val offset = intent.getIntExtra(SPLIT, 1)
-            if (offset in 301..302) {
-                require(apps.toSet() == setOf("com.google.android.youtube")) {
-                    "Native Lab: выбери только YouTube"
+            licenseJob = scope.launch {
+                val id = session()?.user?.id
+                if (id.isNullOrBlank() || !verifyPlus(id)) {
+                    finish("DPI недоступен: не удалось подтвердить TGU+.")
+                    return@launch
                 }
-                check(NativeDpiCore.available) { "Не удалось загрузить RNMD Native Core" }
+                licensedUser = id
+                try {
+                    startAuthorized(apps)
+                } catch (e: Exception) {
+                    finish("Ошибка DPI: ${e.message ?: e.javaClass.simpleName}")
+                    return@launch
+                } catch (e: LinkageError) {
+                    finish("Не удалось загрузить TUN: ${e.javaClass.simpleName}")
+                    return@launch
+                }
+                while (isActive) {
+                    delay(60_000)
+                    if (!verifyPlus(id)) {
+                        finish("DPI отключён: не удалось подтвердить TGU+.")
+                        return@launch
+                    }
+                }
             }
-            if (TlsRecordSplit.isMicroMode(offset)) {
-                require(apps.toSet() == setOf("com.google.android.youtube")) {
-                    "Micro-Split Lab: выбери только YouTube"
-                }
-                require(intent.getBooleanExtra(QUIC, true)) {
-                    "Micro-Split Lab: включи отключение QUIC"
-                }
-            }
-            require(offset in listOf(0, 1, 2, 8, 101, 102, 103, 104, 105, 106, 107, 200, 301, 302, 303) + (310..319).toList())
+        } catch (e: Exception) { finish("Ошибка: ${e.message ?: e.javaClass.simpleName}") }
+        return START_NOT_STICKY
+    }
+
+    private fun startAuthorized(apps: List<String>) {
+            val offset = 320
             val connectivity = getSystemService(ConnectivityManager::class.java)
             fun usable(n: android.net.Network): Boolean {
                 val caps = connectivity.getNetworkCapabilities(n) ?: return false
@@ -126,7 +166,7 @@ class DpiVpnService : VpnService() {
             // Keep dual-stack when link information is missing or DNS requires IPv6.
             ipv6Enabled = link == null || hasIpv6Default ||
                 (!hasIpv4Dns && dns.any { it is java.net.Inet6Address })
-            val builder = Builder().setSession("TGU DPI Lab").setMtu(1500)
+            val builder = Builder().setSession("TGU DPI").setMtu(1500)
                 .addAddress("198.18.0.1", 30).addRoute("0.0.0.0", 0)
                 .setUnderlyingNetworks(arrayOf(network))
             if (ipv6Enabled) builder.addAddress("fd00:198:18::1", 64).addRoute("::", 0)
@@ -139,32 +179,10 @@ class DpiVpnService : VpnService() {
                 try { builder.addAllowedApplication(app); count++ } catch (_: android.content.pm.PackageManager.NameNotFoundException) {}
             }
             require(count > 0) { "Выбранные приложения не установлены" }
-            val adaptive = if (offset == 200) {
-                val signature = (connectivity.getNetworkCapabilities(network)?.let {
-                    listOf(it.hasTransport(NetworkCapabilities.TRANSPORT_WIFI), it.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR))
-                }.toString() + "|" + link?.routes?.map { it.toString() }?.sorted().toString() + "|" +
-                    dns.map { it.hostAddress }.sortedBy { it }.toString())
-                val key = java.security.MessageDigest.getInstance("SHA-256")
-                    .digest(signature.toByteArray()).joinToString("") { "%02x".format(it.toInt() and 255) }.take(24)
-                val prefs = getSharedPreferences("dpi_adaptive_v1", MODE_PRIVATE)
-                AdaptivePolicy(
-                    initialMediaMode = 106,
-                    restore = { group ->
-                        val k = "$key:$group"
-                        if (System.currentTimeMillis() - prefs.getLong("$k:time", 0) in 0..86_400_000L)
-                            prefs.getInt(k, -1).takeIf { it >= 0 } else null
-                    },
-                    persist = { group, mode ->
-                        val k = "$key:$group"
-                        prefs.edit().putInt(k, mode).putLong("$k:time", System.currentTimeMillis()).apply()
-                    },
-                    forget = { group ->
-                        val k = "$key:$group"
-                        prefs.edit().remove(k).remove("$k:time").apply()
-                    }
-                )
-            } else null
-            val socks = LocalDpiSocks(this, network, offset, intent.getBooleanExtra(QUIC, true), adaptive)
+            // Stable mode: tested 4 B first, bounded alternatives only after failures.
+            val adaptive = AdaptivePolicy(stableMicro = true)
+            val suppressQuic = apps.any { it != "com.discord" }
+            val socks = LocalDpiSocks(this, network, offset, suppressQuic, adaptive)
             proxy = socks
             socks.start()
             val fd = builder.establish() ?: error("VPN не разрешён")
@@ -191,13 +209,13 @@ class DpiVpnService : VpnService() {
             DpiRuntime.set(DpiStatus("Включен · ожидание трафика", active = true))
             handler.postDelayed(tick, 1000)
             socks.runProbe()
-        } catch (e: Exception) { finish("Ошибка: ${e.message ?: e.javaClass.simpleName}") }
-          catch (e: LinkageError) { finish("Не удалось загрузить TUN: ${e.javaClass.simpleName}") }
-        return START_NOT_STICKY
     }
 
     private fun cleanup() {
         handler.removeCallbacks(tick)
+        licenseJob?.cancel()
+        licenseJob = null
+        licensedUser = null
         boundNetwork = null
         if (nativeStarted) runCatching { TProxyService.TProxyStopService() }
         nativeStarted = false
@@ -214,6 +232,7 @@ class DpiVpnService : VpnService() {
     override fun onRevoke() { finish("VPN отключён системой") }
     override fun onDestroy() {
         cleanup()
+        scope.cancel()
         if (DpiRuntime.state.value.active || DpiRuntime.state.value.busy) DpiRuntime.set(DpiStatus())
         super.onDestroy()
     }

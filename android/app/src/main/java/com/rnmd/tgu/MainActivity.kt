@@ -203,14 +203,32 @@ private enum class TguPage { HOME, DIAGNOSTICS, ACCOUNT, SETTINGS, DPI }
 private fun TguScreen(rnmdClient: SupabaseClient, openAccount: Boolean) {
     var page by remember { mutableStateOf(if (openAccount) TguPage.ACCOUNT else TguPage.HOME) }
     LaunchedEffect(openAccount) { if (openAccount) page = TguPage.ACCOUNT }
+    val context = LocalContext.current
+    val authStatus by rnmdClient.auth.sessionStatus.collectAsState()
+    val session = (authStatus as? SessionStatus.Authenticated)?.session
+    val userId = session?.user?.id
+    val token = session?.accessToken
+    val repository = remember { RnmdAccountRepository(context.applicationContext) }
+    var hasPlus by remember(userId, token) { mutableStateOf(false) }
+    LaunchedEffect(userId, token) {
+        if (userId.isNullOrBlank() || token.isNullOrBlank()) return@LaunchedEffect
+        while (true) {
+            hasPlus = try {
+                withContext(Dispatchers.IO) { repository.hasTguPlus(token, userId) }
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+              catch (_: Exception) { false }
+            delay(30_000)
+        }
+    }
+    val dpiPage = page == TguPage.DPI && hasPlus
     Column(Modifier.fillMaxSize().background(TguBackground)) {
         Box(Modifier.weight(1f)) {
             when (page) {
-                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS }, onDpi = { page = TguPage.DPI })
-                TguPage.DPI -> Column(Modifier.fillMaxSize()) {
-                    ScreenHeader("DPI Lab", "EXPERIMENTAL", onBack = { page = TguPage.HOME })
+                TguPage.HOME -> HomeScreen(onSettings = { page = TguPage.SETTINGS }, onDpi = if (hasPlus) ({ page = TguPage.DPI }) else null)
+                TguPage.DPI -> if (dpiPage) Column(Modifier.fillMaxSize()) {
+                    ScreenHeader("DPI", "TGU+", onBack = { page = TguPage.HOME })
                     DpiScreen()
-                }
+                } else HomeScreen(onSettings = { page = TguPage.SETTINGS }, onDpi = null)
                 TguPage.DIAGNOSTICS -> Column(Modifier.fillMaxSize()) {
                     ScreenHeader("Диагностика", "")
                     DiagnosticsScreen()
@@ -419,7 +437,7 @@ private fun TguPowerGlyph(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun HomeScreen(onSettings: () -> Unit, onDpi: () -> Unit) {
+private fun HomeScreen(onSettings: () -> Unit, onDpi: (() -> Unit)?) {
     val context = LocalContext.current
     val engine by LocalProxyRuntime.state.collectAsState()
     val running = engine.status == LocalProxyStatus.RUNNING
@@ -460,8 +478,10 @@ private fun HomeScreen(onSettings: () -> Unit, onDpi: () -> Unit) {
                     disabledContainerColor = TguPanel, disabledContentColor = TguMuted),
             ) { Text("Применить в Telegram", fontSize = 14.sp, fontWeight = FontWeight.Medium) }
             Spacer(Modifier.weight(1.25f))
-            val dpi by DpiRuntime.state.collectAsState()
-            SettingsOptionRow("DPI Lab", dpi.label, "⌁", onDpi)
+            if (onDpi != null) {
+                val dpi by DpiRuntime.state.collectAsState()
+                SettingsOptionRow("DPI", dpi.label, "⌁", onDpi)
+            }
             Spacer(Modifier.height(8.dp))
         }
     }
@@ -548,7 +568,7 @@ private fun AccountScreen(
         errorMessage = null
         try {
             snapshot = withContext(Dispatchers.IO) {
-                repository.registerCurrentDevice(currentSession.accessToken, "0.9.6")
+                repository.registerCurrentDevice(currentSession.accessToken, BuildConfig.VERSION_NAME)
                 repository.loadAccount(currentSession.accessToken, userId)
             }
         } catch (_: Exception) {
@@ -664,7 +684,7 @@ private fun AccountScreen(
                     Text("RNMD ID", color = TguMuted, fontSize = 9.sp)
                     Text(shortId, color = TguText, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     Text(
-                        if (hasPlus) "Лицензия TGU+ активна." else "К аккаунту привязан TGU Free. Платные возможности появятся после релиза TGU+.",
+                        if (hasPlus) "Лицензия TGU+ активна." else "К аккаунту привязан TGU Free. DPI доступен с активной лицензией TGU+.",
                         color = TguMuted,
                         fontSize = 10.sp,
                         lineHeight = 15.sp,
@@ -801,7 +821,7 @@ private fun AccountScreen(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text("О приложении", Modifier.weight(1f), color = TguText, fontSize = 12.sp)
-                Text("TGU 0.9.6 · RNMDTEAM", color = TguMuted, fontSize = 9.sp)
+                Text("TGU ${BuildConfig.VERSION_NAME} · RNMDTEAM", color = TguMuted, fontSize = 9.sp)
             }
         }
     }
