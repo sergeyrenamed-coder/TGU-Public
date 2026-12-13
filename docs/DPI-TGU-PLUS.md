@@ -19,3 +19,12 @@ Verify signed-in active Plus, Free, expired entitlement, sign-out while DPI
 is active, API unavailable, user change, YouTube/Discord together, and
 upgrade compatibility before publishing an APK. CI unit tests are not
 a substitute for those physical-device/account tests.
+
+## Background authentication fix
+RNMD Auth uses `enableLifecycleCallbacks = false` with automatic token refresh
+because the foreground VPN service outlives the UI. A transient initializing or
+refresh-failure state no longer immediately stops a previously verified session.
+A new start still needs a server-verified entitlement; periodic verification
+waits at most 15 seconds for a usable session per check, and failed verification
+stops DPI. Explicit sign-out or account change stops it on the service tick.
+No permanent local Plus flag is used.

@@ -38,6 +38,11 @@ object RnmdIdClient {
                 val secureStorage = EncryptedAuthStorage(context.applicationContext)
                 createSupabaseClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY) {
                     install(Auth) {
+                        // DPI is a foreground service that must retain RNMD ID while
+                        // the Activity is backgrounded. Supabase 3.1.0 otherwise stops
+                        // refresh and resets sessionStatus to Initializing on process onStop.
+                        enableLifecycleCallbacks = false
+                        alwaysAutoRefresh = true
                         flowType = FlowType.PKCE
                         scheme = "tgu"
                         host = "auth"

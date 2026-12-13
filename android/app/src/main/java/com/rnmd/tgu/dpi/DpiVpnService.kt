@@ -19,6 +19,7 @@ import com.rnmd.tgu.account.RnmdIdClient
 import io.github.jan.supabase.auth.auth
 import io.github.jan.supabase.auth.status.SessionStatus
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 
 class DpiVpnService : VpnService() {
     companion object {
@@ -42,21 +43,40 @@ class DpiVpnService : VpnService() {
     private fun session() = (RnmdIdClient.get(applicationContext).auth.sessionStatus.value
         as? SessionStatus.Authenticated)?.session
 
+    // Initializing/RefreshFailure are not a sign-out. Keep the existing
+    // verified connection during transient auth refresh, but never authorize a
+    // new connection or extend the verification interval without a server check.
+    private fun sessionInvalidFor(expectedUser: String): Boolean =
+        when (val status = RnmdIdClient.get(applicationContext).auth.sessionStatus.value) {
+            is SessionStatus.NotAuthenticated -> true
+            is SessionStatus.Authenticated -> status.session.user?.id != expectedUser
+            else -> false
+        }
+
+    private suspend fun verifiedSession(expectedUser: String): io.github.jan.supabase.auth.user.UserSession? {
+        val status = withTimeoutOrNull(15_000L) {
+            RnmdIdClient.get(applicationContext).auth.sessionStatus.first {
+                it is SessionStatus.Authenticated || it is SessionStatus.NotAuthenticated
+            }
+        }
+        return (status as? SessionStatus.Authenticated)?.session?.takeIf { it.user?.id == expectedUser }
+    }
+
     private suspend fun verifyPlus(expectedUser: String): Boolean {
-        val current = session() ?: return false
-        if (current.user?.id != expectedUser) return false
+        val current = verifiedSession(expectedUser) ?: return false
         val allowed = try {
             withContext(Dispatchers.IO) {
                 RnmdAccountRepository(applicationContext).hasTguPlus(current.accessToken, expectedUser)
             }
         } catch (e: CancellationException) { throw e }
           catch (_: Exception) { false }
-        return allowed && session()?.user?.id == expectedUser
+        return allowed && !sessionInvalidFor(expectedUser) && verifiedSession(expectedUser) != null
     }
     private val tick = object : Runnable {
         override fun run() {
             val socks = proxy ?: return
-            if (licensedUser == null || session()?.user?.id != licensedUser) {
+            val owner = licensedUser
+            if (owner == null || sessionInvalidFor(owner)) {
                 finish("DPI отключён: требуется активная лицензия TGU+.")
                 return
             }
