@@ -8,7 +8,7 @@ type Section = "overview" | "diagnostics" | "settings" | "account" | "about" | "
 type ReferenceProfile = { id: string; label: string; description: string };
 type ReferenceStatus = { active: boolean; available: boolean; directory: string; bundle: string; profiles: ReferenceProfile[]; strategy: string | null; message: string; exit_code: number | null; output: string };
 type HttpsCheck = { name: string; elapsed_ms: number; http_status: number | null; error: string | null };
-type LabStatus = { active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string; pac_requests: number; denied: number; bytes_up: number; bytes_down: number; responses: number; no_response: number; clean_eof: number; recent: string[] };
+type LabStatus = { system_pac: boolean; pac_message: string; active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string; pac_requests: number; denied: number; bytes_up: number; bytes_down: number; responses: number; no_response: number; clean_eof: number; recent: string[] };
 type DpiProbe = { platform: string; status: string; windivert_dll_found: boolean; windivert_driver_found: boolean; driver_opened: boolean; resource_directory: string; win32_error: number | null; message: string };
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
 type RnmdOrder = { id: string; product_code: string; status: string; currency: string; amount_minor: number; created_at: string };
@@ -94,6 +94,11 @@ function App() {
   const [dpiBusy, setDpiBusy] = useState(false);
   const [lab, setLab] = useState<LabStatus | null>(null);
   const [strategy, setStrategy] = useState(4);
+  const [useSystemPac, setUseSystemPac] = useState(false);
+  const [pacRecovery, setPacRecovery] = useState("");
+  useEffect(() => {
+    if(section==="dpi") void invoke<string>("dpi_pac_recovery").then(setPacRecovery).catch(()=>{});
+  },[section]);
   const [labBusy, setLabBusy] = useState(false);
   const [labError, setLabError] = useState<string | null>(null);
   const [reference, setReference] = useState<ReferenceStatus | null>(null);
@@ -131,7 +136,7 @@ function App() {
   }, [section]);
   async function toggleLab() {
     setLabBusy(true); setLabError(null);
-    try { setLab(await (lab?.active ? invoke<LabStatus>("dpi_lab_stop") : invoke<LabStatus>("dpi_lab_start", { strategy }))); }
+    try { setLab(await (lab?.active ? invoke<LabStatus>("dpi_lab_stop") : invoke<LabStatus>("dpi_lab_start", { strategy, systemPac: useSystemPac }))); }
     catch (error) { setLabError(String(error)); }
     finally { setLabBusy(false); }
   }
@@ -409,9 +414,13 @@ function App() {
           <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || refBusy || reference?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
             <label className="form-field"><span>Стратегия (Discord и остальные целевые TLS: Combined SNI)</span><select disabled={lab?.active || labBusy} value={strategy} onChange={e => setStrategy(Number(e.target.value))}><option value={0}>Direct (контроль)</option>{[2,4,8,16].map(n => <option key={n} value={n}>TLS Micro {n} B · GoogleVideo</option>)}<option value={104}>Combined SNI · все целевые домены</option></select></label>
-            <p>Chrome / Edge: отдельный тестовый профиль, PAC URL <code>http://127.0.0.1:18439/proxy.pac</code>, отключи QUIC в этом профиле. Команда запуска — в WINDOWS_DPI_LAB.md внутри архива.</p>
+            <label className="form-field"><span><input type="checkbox" checked={lab?.active ? lab.system_pac : useSystemPac} disabled={lab?.active || labBusy} onChange={e=>setUseSystemPac(e.target.checked)}/> Подключать системный PAC Windows</span></label>
+            <p>{lab?.active ? lab.system_pac ? "Системный PAC: включён. Открой обычный браузер." : "Режим отдельного браузера." : "Системный PAC необязателен. Перед включением отключи INCY/Happ и другие системные прокси."}</p>
+            {lab?.pac_message && <p>{lab.pac_message}</p>}
+            {pacRecovery && <small>{pacRecovery}</small>}
+            <p>Без системного PAC: отдельный тестовый профиль, PAC URL <code>http://127.0.0.1:18439/proxy.pac</code>. Команда запуска — в WINDOWS_DPI_LAB.md.</p>
             <p>Контроль: открой https://example.com в тестовом браузере. Он проходит через тот же прокси, но без TLS-фрагментации. Затем проверь YouTube и Discord Web.</p>
-            <p>Не изменяет системный прокси. Нативный Discord и UDP пока не поддерживаются.</p>
+            <p>Системный PAC действует только для приложений, которые его поддерживают. UDP и нативный Discord пока не подтверждены. Остальные сайты DIRECT.</p>
             {lab && <><dl className="direct-details"><div><dt>CONNECT</dt><dd>{lab.accepted}</dd></div><div><dt>Upstream</dt><dd>{lab.connected}</dd></div><div><dt>TLS split</dt><dd>{lab.split}</dd></div><div><dt>Записей в сокет</dt><dd>{lab.writes}</dd></div><div><dt>Ошибки</dt><dd>{lab.errors}</dd></div><div><dt>PAC запросы / отказано</dt><dd>{lab.pac_requests} / {lab.denied}</dd></div><div><dt>Ответ сервера / без ответа</dt><dd>{lab.responses} / {lab.no_response}</dd></div><div><dt>Чистый EOF</dt><dd>{lab.clean_eof}</dd></div><div><dt>Трафик ↑ / ↓</dt><dd>{formatBytes(lab.bytes_up)} / {formatBytes(lab.bytes_down)}</dd></div></dl><p>{lab.message}</p><details open><summary>Последние события ({lab.recent.length})</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontSize:"12px",lineHeight:"1.6"}}>{lab.recent.join("\n")}</pre><button type="button" className="button secondary" onClick={() => void navigator.clipboard.writeText(lab.recent.join("\n")).catch(() => setLabError("Не удалось скопировать журнал."))}>Копировать журнал</button></details></>}
             {labError && <p role="alert">{labError}</p>}
           </section>

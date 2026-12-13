@@ -11,6 +11,7 @@ mod diagnostics;
 mod dpi;
 mod dpi_lab;
 mod dpi_reference;
+mod system_pac;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -18,8 +19,14 @@ pub fn run() {
         .manage(engine::EngineState::default())
         .manage(dpi_lab::LabState::default())
         .manage(dpi_reference::ReferenceState::default())
+        .manage(system_pac::RecoveryStatus::default())
         .plugin(tauri_plugin_opener::init())
-        .setup(|app| tray::install(app))
+        .setup(|app| {
+            use tauri::Manager;
+            let message=system_pac::recover(app.handle());
+            if let Ok(mut status)=app.state::<system_pac::RecoveryStatus>().0.lock(){*status=message;}
+            tray::install(app)
+        })
         .on_window_event(tray::on_window_event)
         .invoke_handler(tauri::generate_handler![
             settings::settings_load,
@@ -37,6 +44,7 @@ pub fn run() {
             dpi_lab::dpi_lab_start,
             dpi_lab::dpi_lab_status,
             dpi_lab::dpi_lab_stop,
+            system_pac::dpi_pac_recovery,
             dpi_reference::dpi_reference_status,
             dpi_reference::dpi_reference_start,
             dpi_reference::dpi_reference_stop,

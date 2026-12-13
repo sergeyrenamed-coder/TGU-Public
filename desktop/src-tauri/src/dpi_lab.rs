@@ -116,10 +116,11 @@ impl Counters {
 pub struct LabStatus {
     active: bool, mode: u16, pac_url: String, proxy_address: String,
     accepted: u64, connected: u64, split: u64, writes: u64, errors: u64, message: String,
+    system_pac: bool, pac_message: String,
     pac_requests: u64, denied: u64, bytes_up: u64, bytes_down: u64,
     responses: u64, no_response: u64, clean_eof: u64, recent: Vec<String>,
 }
-struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16 }
+struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, system_pac: bool, pac_note: crate::system_pac::Note }
 #[derive(Default)]
 pub struct LabState(Mutex<Option<Runtime>>);
 impl LabState {
@@ -147,6 +148,8 @@ fn snapshot(r: Option<&Runtime>) -> LabStatus {
         split: r.map_or(0,|r|load(&r.stats.split)),
         writes: r.map_or(0,|r|load(&r.stats.writes)),
         errors: r.map_or(0,|r|load(&r.stats.errors)),
+        system_pac: r.is_some_and(|r|r.system_pac && !r.job.is_finished()),
+        pac_message: r.and_then(|r|r.pac_note.lock().ok().map(|s|s.clone())).unwrap_or_default(),
         pac_requests: r.map_or(0,|r|load(&r.stats.pac_requests)),
         denied: r.map_or(0,|r|load(&r.stats.denied)),
         bytes_up: r.map_or(0,|r|load(&r.stats.bytes_up)),
@@ -162,6 +165,12 @@ fn snapshot(r: Option<&Runtime>) -> LabStatus {
 fn pac() -> String {
     let tests = HOSTS.iter().map(|d| format!("host === \"{d}\" || dnsDomainIs(host, \".{d}\")")).collect::<Vec<_>>().join(" || ");
     format!("function FindProxyForURL(url, host) {{ host=host.toLowerCase(); if (host === \"{CONTROL_HOST}\" || {tests}) return \"PROXY 127.0.0.1:{PORT}\"; return \"DIRECT\"; }}")
+}
+fn system_pac() -> String {
+    // Only HTTPS targets. Fail open to DIRECT if the local proxy is unavailable.
+    pac().replace("if (host ===", "if (url.substring(0,6).toLowerCase() === \"https:\" && (host ===")
+        .replace(") return \"PROXY", ")) return \"PROXY")
+        .replace(&format!("127.0.0.1:{PORT}\""),&format!("127.0.0.1:{PORT}; DIRECT\""))
 }
 fn authority(s: &str) -> Option<String> {
     let (host, port) = s.rsplit_once(':')?;
@@ -249,9 +258,9 @@ async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io
     let mut fields = head.lines().next().unwrap_or("").split_whitespace();
     let method = fields.next().unwrap_or("");
     let target = fields.next().unwrap_or("");
-    if method == "GET" && target == "/proxy.pac" {
+    if method == "GET" && (target == "/proxy.pac" || target.starts_with("/proxy.pac?rnmd=")) {
         stats.pac_requests.fetch_add(1,Ordering::Relaxed);
-        let body = pac();
+        let body = if target == "/proxy.pac" {pac()} else {system_pac()};
         let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
         return client.write_all(reply.as_bytes()).await;
     }
@@ -327,7 +336,7 @@ pub async fn dpi_lab_stop(app: AppHandle) -> LabStatus {
     dpi_lab_status(app).await
 }
 #[tauri::command]
-pub async fn dpi_lab_start(app: AppHandle, strategy: u16) -> Result<LabStatus,String> {
+pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<bool>) -> Result<LabStatus,String> {
     let _mode=crate::dpi_reference::MODE_LOCK.lock().await;
     if app.state::<crate::dpi_reference::ReferenceState>().active().await {return Err("Сначала останови эталонный движок.".into());}
     let m = mode(strategy)?;
@@ -336,17 +345,31 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16) -> Result<LabStatus,St
     if r.as_ref().is_some_and(|r|!r.job.is_finished()) { return Err("Сначала выключи текущий режим.".into()); }
     let owner = authorized(&app,None).await?;
     let listener = TcpListener::bind(("127.0.0.1",PORT)).await.map_err(|e|format!("Локальный порт {PORT}: {e}"))?;
+    let system_pac=system_pac.unwrap_or(false);
+    let pac_note=Arc::new(StdMutex::new(String::new()));
+    let guard=if system_pac {
+        Some(crate::system_pac::Guard::enable(&app,pac_note.clone())?)
+    }else{None};
     let stats = Arc::new(Counters::default());
     stats.reason("Локальный тестовый прокси запущен.");
     let task_stats=stats.clone();
     let task_app=app.clone();
     let job=tokio::spawn(async move {
+        let guard=guard; // owned for full task lifetime, including abort
         let mut sessions=JoinSet::new();
+        let mut ownership=interval(Duration::from_secs(5));
+        ownership.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut check=interval(Duration::from_secs(60));
         check.set_missed_tick_behavior(MissedTickBehavior::Skip);
         check.tick().await;
         loop {
             tokio::select! {
+                _ = ownership.tick(), if guard.is_some() => {
+                    if !matches!(guard.as_ref().map(|g|g.still_owned()),Some(Ok(true))){
+                        task_stats.reason("Остановлено: настройки системного PAC изменились или недоступны.");
+                        break;
+                    }
+                }
                 _ = check.tick() => {
                     if !matches!(timeout(Duration::from_secs(25),authorized(&task_app,Some(&owner))).await,Ok(Ok(_))) {
                         task_stats.reason("Остановлено: не удалось подтвердить TGU+.");
@@ -367,8 +390,9 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16) -> Result<LabStatus,St
             }
         }
         sessions.shutdown().await;
+        drop(guard);
     });
-    *r=Some(Runtime{job,stats,mode:strategy});
+    *r=Some(Runtime{job,stats,mode:strategy,system_pac,pac_note});
     Ok(snapshot(r.as_ref()))
 }
 
@@ -413,6 +437,8 @@ mod tests {
         assert_eq!(authority("example.com:443").as_deref(),Some(CONTROL_HOST));
         assert!(authority("other.example.com:443").is_none());
         assert!(pac().contains("example.com"));
+        assert!(system_pac().contains("https:"));
+        assert!(system_pac().contains("PROXY 127.0.0.1:18439; DIRECT"));
         assert!(!allowed(CONTROL_HOST));
         assert!(!public_ip("192.168.1.1".parse().unwrap()));
         assert!(!public_ip("::1".parse().unwrap()));

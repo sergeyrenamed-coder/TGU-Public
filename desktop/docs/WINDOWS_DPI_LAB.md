@@ -98,3 +98,31 @@ signature enforcement remains enabled. Do not disable Secure Boot or antivirus.
 The full research catalog is in WINDOWS_DPI_STRATEGIES.md. BlockCheck2 remains
 an independent upstream tool for broader experiments. No profile has been
 validated against the user's ISP by CI. Do not run multiple packet engines together.
+
+## Stage 3.1 — optional Windows system PAC
+
+1. Fully quit INCY/Happ and disable their manual proxy/PAC in Windows Settings.
+   TGU refuses to overwrite an active manual proxy or existing PAC. Keep other
+   packet engines stopped. Ordinary auto-detect (WPAD) is saved and temporarily
+   disabled when TGU owns the PAC.
+2. In TLS Lab select a strategy, check the system PAC checkbox, click Включить.
+   This mode does not require elevation. Open your ordinary Chrome/Edge/Yandex
+   browser; restart it if it has cached old proxy settings. In Windows Settings,
+   Network & Internet > Proxy, the setup script should be enabled with a unique
+   local PAC URL under 127.0.0.1:18439. Do not configure a manual proxy port.
+3. Test example.com and target sites; the target HTTPS and control traffic go
+   via local CONNECT, other traffic DIRECT. The system PAC includes DIRECT
+   fallback if its local proxy is unavailable. It is not a privacy VPN.
+4. Stop TLS Lab and verify that the previous flags and PAC URL were restored.
+   Minimize to tray keeps the relay running. Sign-out, tray exit and a failed
+   license verification stop the worker and restore settings. If another app
+   changes the settings, TGU stops and does not overwrite that app's changes.
+5. If TGU is killed, restart it to recover using its per-user recovery journal.
+   This is restart-based recovery, not an always-running watchdog. If recovery
+   fails, disable the TGU setup script manually in Windows proxy settings.
+
+This mode uses WinINet per-connection options for current-user LAN settings,
+not WinHTTP global settings, and does not modify VPN configuration or firewall.
+It does not improve the actual TLS strategy. Apps ignoring system PAC and UDP
+are outside scope. Proxy settings changes are not atomic against external apps;
+this is an experimental feature and must be tested on a non-managed Windows PC.
