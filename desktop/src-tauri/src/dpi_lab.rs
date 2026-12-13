@@ -65,9 +65,9 @@ fn sni(b: &[u8]) -> Option<(usize, &str)> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode { Direct, Micro(usize), Combined, DoubleSplit }
+enum Mode { Direct, Micro(usize), Combined, DoubleSplit, PacketOnly, CombinedPacket, Hybrid }
 fn mode(n: u16) -> Result<Mode,String> {
-    match n { 0 => Ok(Mode::Direct), 2|4|8|16|32|64|128|256|512|1024 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), 200 => Ok(Mode::DoubleSplit), _ => Err("Неизвестный режим TLS.".into()) }
+    match n { 0 => Ok(Mode::Direct), 2|4|8|16|32|64|128|256|512|1024 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), 200 => Ok(Mode::DoubleSplit), 201 => Ok(Mode::PacketOnly), 202 => Ok(Mode::Hybrid), _ => Err("Неизвестный режим TLS.".into()) }
 }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum Scope { Legacy, Media, YouTube, Discord, All }
@@ -81,7 +81,7 @@ impl Scope {
 }
 fn effective(host:&str, selected:Mode, scope:Scope)->Mode{
     if !allowed(host) {return Mode::Direct;}
-    if !matches!(selected,Mode::Micro(_)|Mode::DoubleSplit){return selected;}
+    if !matches!(selected,Mode::Micro(_)|Mode::DoubleSplit|Mode::PacketOnly|Mode::Hybrid){return selected;}
     match scope {
         Scope::Legacy=>if media(host){selected}else{Mode::Combined},
         Scope::Media=>if media(host){selected}else{Mode::Direct},
@@ -91,7 +91,38 @@ fn effective(host:&str, selected:Mode, scope:Scope)->Mode{
     }
 }
 fn mode_label(m:Mode)->String{
-    match m {Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B"),Mode::DoubleSplit=>"RNMD DoubleSplit".into()}
+    match m {Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B"),Mode::DoubleSplit=>"RNMD DoubleSplit".into(),Mode::PacketOnly=>"RNMD TCP Only".into(),Mode::CombinedPacket=>"Combined + TCP".into(),Mode::Hybrid=>"RNMD Hybrid".into()}
+}
+fn packet_mode(m:Mode)->bool{matches!(m,Mode::DoubleSplit|Mode::PacketOnly|Mode::CombinedPacket)}
+const HYBRID_MODES:[Mode;4]=[Mode::PacketOnly,Mode::CombinedPacket,Mode::DoubleSplit,Mode::Direct];
+#[derive(Default)]
+struct TrialCounters{started:AtomicU64,handshake:AtomicU64,alert:AtomicU64,other:AtomicU64,empty:AtomicU64}
+#[derive(Default)]
+struct HybridGroup{next:AtomicU64,trials:[TrialCounters;4]}
+#[derive(Serialize)]
+struct TrialSnapshot{mode:String,started:u64,handshake:u64,alert:u64,other:u64,empty:u64}
+#[derive(Serialize)]
+struct HybridSnapshot{name:&'static str,trials:Vec<TrialSnapshot>}
+impl HybridGroup{
+    fn select(&self)->usize{
+        let n=self.next.fetch_add(1,Ordering::Relaxed);
+        // Initial balanced sample, then one exploration for every four trials.
+        if n<12{return n as usize%4;}
+        if n%4==0{return (n/4) as usize%4;}
+        let load=|a:&AtomicU64|a.load(Ordering::Relaxed);
+        (0..4).max_by_key(|&i|{
+            let t=&self.trials[i];
+            let h=load(&t.handshake);
+            let resolved=h+load(&t.alert)+load(&t.other)+load(&t.empty);
+            // Smoothed response score, not proof of usable HTTPS.
+            ((h+1)*1000/(resolved+4),std::cmp::Reverse(load(&t.started)),std::cmp::Reverse(i))
+        }).unwrap_or(0)
+    }
+    fn begin(&self,i:usize){self.trials[i].started.fetch_add(1,Ordering::Relaxed);}
+    fn snapshot(&self,name:&'static str)->HybridSnapshot{
+        let n=|a:&AtomicU64|a.load(Ordering::Relaxed);
+        HybridSnapshot{name,trials:self.trials.iter().enumerate().map(|(i,t)|TrialSnapshot{mode:mode_label(HYBRID_MODES[i]),started:n(&t.started),handshake:n(&t.handshake),alert:n(&t.alert),other:n(&t.other),empty:n(&t.empty)}).collect()}
+    }
 }
 const GROUP_NAMES:[&str;4]=["CONTROL","YouTube","GoogleVideo","Discord"];
 fn group_index(host:&str)->usize{
@@ -105,7 +136,7 @@ fn record(header: &[u8], bytes: &[u8]) -> Vec<u8> {
 }
 fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
     let original = || vec![b.to_vec()];
-    if m == Mode::Direct || b.len() > 16389 { return original(); }
+    if matches!(m,Mode::Direct|Mode::PacketOnly|Mode::Hybrid) || b.len() > 16389 { return original(); }
     let Some((pos, name)) = sni(b) else { return original(); };
     if !name.eq_ignore_ascii_case(host) || !allowed(host) { return original(); }
     let payload = &b[5..];
@@ -123,12 +154,12 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
 #[derive(Default)]
 struct GroupCounters {
     connected:AtomicU64, responses:AtomicU64, no_response:AtomicU64,
-    direct:AtomicU64, micro:AtomicU64, combined:AtomicU64, double_split:AtomicU64, unchanged:AtomicU64,
+    direct:AtomicU64, micro:AtomicU64, combined:AtomicU64, double_split:AtomicU64, packet_only:AtomicU64, combined_packet:AtomicU64, unchanged:AtomicU64,
 }
 #[derive(Serialize)]
 struct GroupSnapshot {
     name:&'static str, connected:u64, responses:u64, no_response:u64,
-    direct:u64, micro:u64, combined:u64, double_split:u64, unchanged:u64,
+    direct:u64, micro:u64, combined:u64, double_split:u64, packet_only:u64, combined_packet:u64, unchanged:u64,
 }
 impl GroupCounters {
     fn applied(&self,m:Mode,modified:bool){
@@ -137,19 +168,22 @@ impl GroupCounters {
             (Mode::Micro(_),true)=>&self.micro,
             (Mode::Combined,true)=>&self.combined,
             (Mode::DoubleSplit,true)=>&self.double_split,
+            (Mode::PacketOnly,true)=>&self.packet_only,
+            (Mode::CombinedPacket,true)=>&self.combined_packet,
             _=>&self.unchanged,
         };
         c.fetch_add(1,Ordering::Relaxed);
     }
     fn snapshot(&self,name:&'static str)->GroupSnapshot {
         let n=|x:&AtomicU64|x.load(Ordering::Relaxed);
-        GroupSnapshot{name,connected:n(&self.connected),responses:n(&self.responses),no_response:n(&self.no_response),direct:n(&self.direct),micro:n(&self.micro),combined:n(&self.combined),double_split:n(&self.double_split),unchanged:n(&self.unchanged)}
+        GroupSnapshot{name,connected:n(&self.connected),responses:n(&self.responses),no_response:n(&self.no_response),direct:n(&self.direct),micro:n(&self.micro),combined:n(&self.combined),double_split:n(&self.double_split),packet_only:n(&self.packet_only),combined_packet:n(&self.combined_packet),unchanged:n(&self.unchanged)}
     }
 }
 #[derive(Default)]
 struct Counters {
     groups:[GroupCounters;4],
     packet:Arc<PacketStats>,
+    hybrid:[HybridGroup;4],
     accepted: AtomicU64, connected: AtomicU64, split: AtomicU64,
     writes: AtomicU64, errors: AtomicU64,
     pac_requests: AtomicU64, denied: AtomicU64,
@@ -172,7 +206,7 @@ impl Counters {
 pub struct LabStatus {
     active: bool, mode: u16, pac_url: String, proxy_address: String,
     accepted: u64, connected: u64, split: u64, writes: u64, errors: u64, message: String,
-    system_pac: bool, pac_message: String, scope: &'static str, groups: Vec<GroupSnapshot>, packet:double_split::PacketSnapshot,
+    system_pac: bool, pac_message: String, scope: &'static str, groups: Vec<GroupSnapshot>, packet:double_split::PacketSnapshot, hybrid:Vec<HybridSnapshot>,
     pac_requests: u64, denied: u64, bytes_up: u64, bytes_down: u64,
     responses: u64, no_response: u64, clean_eof: u64, recent: Vec<String>,
 }
@@ -199,6 +233,7 @@ fn snapshot(r: Option<&Runtime>) -> LabStatus {
         mode: r.map_or(4, |r|r.mode),
         scope: r.map_or(Scope::YouTube, |r|r.scope).id(),
         packet:r.map_or_else(||PacketStats::default().snapshot(),|r|r.stats.packet.snapshot()),
+        hybrid:GROUP_NAMES.iter().enumerate().map(|(i,&name)|r.map_or_else(||HybridGroup::default().snapshot(name),|r|r.stats.hybrid[i].snapshot(name))).collect(),
         groups: GROUP_NAMES.iter().enumerate().map(|(i,&name)|r.map_or_else(||GroupCounters::default().snapshot(name),|r|r.stats.groups[i].snapshot(name))).collect(),
         pac_url: format!("http://127.0.0.1:{PORT}/proxy.pac"),
         proxy_address: format!("127.0.0.1:{PORT}"),
@@ -286,33 +321,46 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
     src.read_exact(&mut b[5..]).await.map_err(|e|stage("client TLS record",e))?;
     let parts = plan(&b,host,m);
     let modified = parts.len()>1;
-    let applied=if modified {mode_label(m)} else {"unchanged".into()};
-    let guard=if modified && m==Mode::DoubleSplit{
+    let valid=sni(&b).is_some_and(|(_,name)|name.eq_ignore_ascii_case(host)) && allowed(host);
+    // Packet-only keeps the TLS record byte-for-byte unchanged.
+    let wants_packet=packet_mode(m) && valid;
+    let guard=if wants_packet{
         let prefix:usize=parts.iter().map(Vec::len).sum();
         match double_split::Guard::start(dst.local_addr()?,dst.peer_addr()?,prefix,stats.packet.clone()){
             Ok(g)=>{stats.event(format!("{label}: WinDivert attached; initial stream {prefix} B"));Some(g)}
-            Err(e)=>{stats.event(format!("{label}: DoubleSplit packet setup failed: {e}"));return Err(io::Error::new(io::ErrorKind::Other,e));}
+            Err(e)=>{stats.event(format!("{label}: packet setup failed: {e}"));return Err(io::Error::new(io::ErrorKind::Other,e));}
         }
-    }else{None};
+    }else{
+        if packet_mode(m){stats.packet.skipped();stats.event(format!("{label}: packet attach skipped (unrecognized or mismatched ClientHello)"));}
+        None
+    };
+    let applied=if modified || guard.is_some() {mode_label(m)} else {"unchanged".into()};
     stats.event(format!("{label}: ClientHello {} B, SNI match={}, planned={}, writes={}",b.len(),sni(&b).is_some_and(|(_,name)|name.eq_ignore_ascii_case(host)),applied,parts.len()));
-    for (i,p) in parts.iter().enumerate() {
-        // Combined SNI uses short pacing on distinct writes; micro uses valid TLS records.
-        if i>0 && m == Mode::Combined { tokio::time::sleep(Duration::from_millis(20)).await; }
-        write_up(dst,p,stats).await?;
-        if modified { stats.writes.fetch_add(1,Ordering::Relaxed); }
+    if guard.is_some(){
+        // Let the packet backend control TCP segmentation rather than depending on
+        // small socket writes. Concatenation leaves the TLS record stream intact.
+        let wire=parts.concat();
+        write_up(dst,&wire,stats).await?;
+        if modified {stats.writes.fetch_add(1,Ordering::Relaxed);}
+    }else{
+        for (i,p) in parts.iter().enumerate() {
+            if i>0 && m == Mode::Combined { tokio::time::sleep(Duration::from_millis(20)).await; }
+            write_up(dst,p,stats).await?;
+            if modified {stats.writes.fetch_add(1,Ordering::Relaxed);}
+        }
     }
     if modified { stats.split.fetch_add(1,Ordering::Relaxed); }
-    g.applied(m,modified);
-    stats.event(format!("{label}: applied={applied}; writes completed={}",parts.len()));
+    g.applied(m,modified||guard.is_some());
+    stats.event(format!("{label}: applied={applied}; TLS parts={}; socket writes={}; packet attached={}",parts.len(),if guard.is_some(){1}else{parts.len()},guard.is_some()));
     Ok(guard)
 }
 // Count bytes as they actually flow; copy_bidirectional only reports totals on success.
-async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool,g:&GroupCounters,mut guard:Option<double_split::Guard>) -> io::Result<()>
+async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool,g:&GroupCounters,mut guard:Option<double_split::Guard>,trial:Option<&TrialCounters>) -> io::Result<()>
 where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
     let mut buf=[0u8;16384];
     loop {
-        let n=if guard.is_some(){
-            timeout(Duration::from_secs(12),src.read(&mut buf)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"DoubleSplit first response timeout"))?
+        let n=if guard.is_some() || (down && trial.is_some() && !seen.load(Ordering::Relaxed)){
+            timeout(Duration::from_secs(12),src.read(&mut buf)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Hybrid/packet first response timeout"))?
         }else{src.read(&mut buf).await}.map_err(|e|stage(if down {"upstream read"} else {"client read"},e))?;
         if n==0 {
             dst.shutdown().await.map_err(|e|stage(if down {"client shutdown"} else {"upstream shutdown"},e))?;
@@ -323,6 +371,10 @@ where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
             stats.responses.fetch_add(1,Ordering::Relaxed);
             g.responses.fetch_add(1,Ordering::Relaxed);
             let kind=match buf[0] {22=>"TLS handshake",21=>"TLS alert",23=>"TLS appdata",_=>"other"};
+            if let Some(t)=trial{
+                let counter=match buf[0]{22=>&t.handshake,21=>&t.alert,_=>&t.other};
+                counter.fetch_add(1,Ordering::Relaxed);
+            }
             stats.event(format!("{label}: first server response {kind}, {n} B"));
         }
         dst.write_all(&buf[..n]).await.map_err(|e|stage(if down {"client write"} else {"upstream write"},e))?;
@@ -349,8 +401,12 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     stats.accepted.fetch_add(1,Ordering::Relaxed);
     let id=stats.next_id.fetch_add(1,Ordering::Relaxed)+1;
     let label=format!("#{} {}",id,group(&host));
-    let g=&stats.groups[group_index(&host)];
-    let m=effective(&host,selected,scope);
+    let idx=group_index(&host);
+    let g=&stats.groups[idx];
+    let requested=effective(&host,selected,scope);
+    let trial_idx=if requested==Mode::Hybrid{Some(stats.hybrid[idx].select())}else{None};
+    let m=trial_idx.map_or(requested,|i|HYBRID_MODES[i]);
+    let trial=trial_idx.map(|i|&stats.hybrid[idx].trials[i]);
     stats.event(format!("{label}: CONNECT selected={}, scope={}, planned={}",mode_label(selected),scope.id(),mode_label(m)));
     let upstream = timeout(Duration::from_secs(12), async {
         let addresses = tokio::net::lookup_host((host.as_str(),443)).await?;
@@ -381,15 +437,24 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     let family=upstream.peer_addr().map(|a|if a.is_ipv4() {"IPv4"} else {"IPv6"}).unwrap_or("?");
     stats.event(format!("{label}: TCP connected ({family})"));
     let seen=std::sync::atomic::AtomicBool::new(false);
+    let mut trial_started=false;
     let result=async {
         let guard=timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats,&label,g)).await
             .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"initial TLS timeout"))??;
+        if let Some(i)=trial_idx{
+            // A packet profile is only eligible for learning when its handle
+            // was attached, otherwise the trial would actually be Direct.
+            if !packet_mode(m)||guard.is_some(){stats.hybrid[idx].begin(i);trial_started=true;}
+        }
         let (cr,cw)=client.split();
         let (ur,uw)=upstream.split();
-        tokio::try_join!(relay(cr,uw,false,&stats,&label,&seen,g,None),relay(ur,cw,true,&stats,&label,&seen,g,guard))?;
+        tokio::try_join!(relay(cr,uw,false,&stats,&label,&seen,g,None,None),relay(ur,cw,true,&stats,&label,&seen,g,guard,if trial_started{trial}else{None}))?;
         Ok::<(),io::Error>(())
     }.await;
-    if !seen.load(Ordering::Relaxed) { stats.no_response.fetch_add(1,Ordering::Relaxed); g.no_response.fetch_add(1,Ordering::Relaxed); }
+    if !seen.load(Ordering::Relaxed) {
+        stats.no_response.fetch_add(1,Ordering::Relaxed);g.no_response.fetch_add(1,Ordering::Relaxed);
+        if trial_started {if let Some(t)=trial{t.empty.fetch_add(1,Ordering::Relaxed);}}
+    }
     match &result {
         Ok(()) => { stats.clean_eof.fetch_add(1,Ordering::Relaxed); stats.event(format!("{label}: EOF, server response={}",seen.load(Ordering::Relaxed))); }
         Err(e) => stats.event(format!("{label}: {e}")),
@@ -424,7 +489,7 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
     let mut r = state.0.lock().await;
     if r.as_ref().is_some_and(|r|!r.job.is_finished()) { return Err("Сначала выключи текущий режим.".into()); }
     let owner = authorized(&app,None).await?;
-    if m==Mode::DoubleSplit{
+    if packet_mode(m)||m==Mode::Hybrid{
         let probe=tokio::task::spawn_blocking(crate::dpi::probe).await.map_err(|e|e.to_string())??;
         if !probe.driver_opened{return Err(probe.message);}
     }
@@ -532,8 +597,19 @@ mod tests {
         assert_eq!(effective(CONTROL_HOST,m,Scope::All),Mode::Direct);
         assert_eq!(effective("unrelated.example",m,Scope::All),Mode::Direct);
         assert!(mode(2048).is_err());
+        assert_eq!(effective("www.youtube.com",Mode::Hybrid,Scope::YouTube),Mode::Hybrid);
+        assert_eq!(effective(CONTROL_HOST,Mode::Hybrid,Scope::All),Mode::Direct);
+        let h=hello("www.youtube.com");
+        assert_eq!(plan(&h,"www.youtube.com",Mode::PacketOnly),vec![h]);
         assert_eq!(effective("www.youtube.com",Mode::DoubleSplit,Scope::YouTube),Mode::DoubleSplit);
         assert_eq!(effective(CONTROL_HOST,Mode::DoubleSplit,Scope::All),Mode::Direct);
+    }
+    #[test] fn hybrid_explores_and_uses_signal(){
+        let g=HybridGroup::default();
+        for n in 0..12{assert_eq!(g.select(),n%4);}
+        g.trials[1].handshake.store(6,Ordering::Relaxed);
+        assert_eq!(g.select(),3); // scheduled exploration
+        assert_eq!(g.select(),1);
     }
     #[test] fn combined_preserves_handshake() {
         let h=hello("discord.com"); let p=plan(&h,"discord.com",Mode::Combined);

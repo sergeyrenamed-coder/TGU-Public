@@ -175,3 +175,26 @@ cover TLS payload preservation, packet payload/sequence/flags, wraparound,
 retransmission range and filter scoping. Verify Windows runtime in a test
 network before considering any stable release. System PAC and license cleanup
 remain as before. No Android or Telegram Direct changes.
+
+## Stage 3.4 — RNMD Hybrid Engine
+
+The new TCP Only profile preserves the original valid ClientHello, but applies
+scoped WinDivert TCP segmentation to its initial bytes. Hybrid selects between
+TCP Only, Combined SNI + TCP, DoubleSplit, and Direct, independently for each
+service group. Twelve initial trials cycle through all four; subsequent trials
+mostly choose a smoothed first-handshake-response score, with periodic
+exploration. This is a lab signal, not proof of successful TLS or video.
+No replay of client handshakes or retry of application requests is performed;
+selection applies only to new connections. The counters reset at each start.
+Packet profiles require an administrator and a valid matching ClientHello.
+A profile skipped due to no recognizable ClientHello, or failed to attach,
+is not treated as a completed trial. The actual packet split count may still
+be zero despite an attached handle; inspect the packet counters separately.
+Packet-enabled writes now concatenate the planned TLS record stream before
+writing so that TCP segmentation is controlled by WinDivert, not assumed from
+socket write boundaries. First-response waits in the hybrid lab are bounded.
+Use the new attempts, skipped, setup errors, captured, max TCP payload and
+injected segment counters to distinguish where the path fails. A zero capture
+count is not evidence that the remote network rejected segmented packets.
+No changes to Android, main, system PAC settings or the external reference
+engine; QUIC and native voice remain out of scope.

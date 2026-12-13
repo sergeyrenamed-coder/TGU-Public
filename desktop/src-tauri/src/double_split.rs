@@ -9,17 +9,20 @@ pub const TLS_CHUNK:usize=128;
 pub const TCP_CHUNK:usize=64;
 #[derive(Default)]
 pub struct PacketStats {
+    attempts:AtomicU64, skipped:AtomicU64, setup_errors:AtomicU64, max_payload:AtomicU64,
     flows:AtomicU64, captured:AtomicU64, split:AtomicU64, segments:AtomicU64,
     passed:AtomicU64, unsupported:AtomicU64, errors:AtomicU64,
 }
 #[derive(Serialize)]
 pub struct PacketSnapshot {
+    attempts:u64,skipped:u64,setup_errors:u64,max_payload:u64,
     flows:u64,captured:u64,split:u64,segments:u64,passed:u64,unsupported:u64,errors:u64,
 }
 impl PacketStats {
+    pub fn skipped(&self){self.skipped.fetch_add(1,Ordering::Relaxed);}
     pub fn snapshot(&self)->PacketSnapshot{
         let n=|v:&AtomicU64|v.load(Ordering::Relaxed);
-        PacketSnapshot{flows:n(&self.flows),captured:n(&self.captured),split:n(&self.split),segments:n(&self.segments),passed:n(&self.passed),unsupported:n(&self.unsupported),errors:n(&self.errors)}
+        PacketSnapshot{attempts:n(&self.attempts),skipped:n(&self.skipped),setup_errors:n(&self.setup_errors),max_payload:n(&self.max_payload),flows:n(&self.flows),captured:n(&self.captured),split:n(&self.split),segments:n(&self.segments),passed:n(&self.passed),unsupported:n(&self.unsupported),errors:n(&self.errors)}
     }
 }
 
@@ -138,6 +141,12 @@ mod native {
     pub struct Guard { api:Arc<Api>, handle:Arc<Mutex<Option<usize>>>, thread:Option<JoinHandle<()>>, stats:Arc<PacketStats> }
     impl Guard{
         pub fn start(local:SocketAddr,peer:SocketAddr,prefix:usize,stats:Arc<PacketStats>)->Result<Self,String>{
+            stats.attempts.fetch_add(1,Ordering::Relaxed);
+            let result=Self::open(local,peer,prefix,stats.clone());
+            if result.is_err(){stats.setup_errors.fetch_add(1,Ordering::Relaxed);}
+            result
+        }
+        fn open(local:SocketAddr,peer:SocketAddr,prefix:usize,stats:Arc<PacketStats>)->Result<Self,String>{
             if prefix==0 || prefix>65575{return Err("DoubleSplit: invalid prefix length".into());}
             let f=CString::new(filter(local,peer)?).map_err(|e|e.to_string())?;
             let api=Arc::new(Api::load()?);
@@ -161,6 +170,7 @@ mod native {
                     s.captured.fetch_add(1,Ordering::Relaxed);
                     let pieces=if !disabled {
                         if let Some(l)=layout(p){
+                            s.max_payload.fetch_max((p.len()-l.data) as u64,Ordering::Relaxed);
                             let first=*base.get_or_insert(l.seq);
                             split_packet(p,l,first,prefix)
                         }else{
