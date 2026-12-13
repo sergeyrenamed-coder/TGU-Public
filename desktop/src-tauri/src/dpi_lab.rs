@@ -66,7 +66,35 @@ fn sni(b: &[u8]) -> Option<(usize, &str)> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode { Direct, Micro(usize), Combined }
 fn mode(n: u16) -> Result<Mode,String> {
-    match n { 0 => Ok(Mode::Direct), 2|4|8|16 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), _ => Err("Неизвестный режим TLS.".into()) }
+    match n { 0 => Ok(Mode::Direct), 2|4|8|16|32|64|128|256|512|1024 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), _ => Err("Неизвестный режим TLS.".into()) }
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+enum Scope { Legacy, Media, YouTube, Discord, All }
+impl Scope {
+    fn parse(s:&str)->Result<Self,String>{
+        match s {"legacy"=>Ok(Self::Legacy),"media"=>Ok(Self::Media),"youtube"=>Ok(Self::YouTube),"discord"=>Ok(Self::Discord),"all"=>Ok(Self::All),_=>Err("Неизвестная область TLS.".into())}
+    }
+    fn id(self)->&'static str {
+        match self {Self::Legacy=>"legacy",Self::Media=>"media",Self::YouTube=>"youtube",Self::Discord=>"discord",Self::All=>"all"}
+    }
+}
+fn effective(host:&str, selected:Mode, scope:Scope)->Mode{
+    if !allowed(host) {return Mode::Direct;}
+    if !matches!(selected,Mode::Micro(_)){return selected;}
+    match scope {
+        Scope::Legacy=>if media(host){selected}else{Mode::Combined},
+        Scope::Media=>if media(host){selected}else{Mode::Direct},
+        Scope::YouTube=>if matches!(group(host),"YouTube"|"GoogleVideo"){selected}else{Mode::Direct},
+        Scope::Discord=>if group(host)=="Discord"{selected}else{Mode::Direct},
+        Scope::All=>selected,
+    }
+}
+fn mode_label(m:Mode)->String{
+    match m {Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B")}
+}
+const GROUP_NAMES:[&str;4]=["CONTROL","YouTube","GoogleVideo","Discord"];
+fn group_index(host:&str)->usize{
+    match group(host) {"CONTROL"=>0,"GoogleVideo"=>2,"Discord"=>3,_=>1}
 }
 fn record(header: &[u8], bytes: &[u8]) -> Vec<u8> {
     let len = (bytes.len() as u16).to_be_bytes();
@@ -81,9 +109,8 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
     if !name.eq_ignore_ascii_case(host) || !allowed(host) { return original(); }
     let payload = &b[5..];
     if let Mode::Micro(size) = m {
-        if media(host) {
-            return payload.chunks(size).map(|p| record(b,p)).collect();
-        }
+        if size == 0 || size >= payload.len() {return original();}
+        return payload.chunks(size).map(|p| record(b,p)).collect();
     }
     // Same combined TLS record / first-byte write as Android for other target hosts.
     let cut = pos + 1 - 5;
@@ -93,7 +120,33 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
 }
 
 #[derive(Default)]
+struct GroupCounters {
+    connected:AtomicU64, responses:AtomicU64, no_response:AtomicU64,
+    direct:AtomicU64, micro:AtomicU64, combined:AtomicU64, unchanged:AtomicU64,
+}
+#[derive(Serialize)]
+struct GroupSnapshot {
+    name:&'static str, connected:u64, responses:u64, no_response:u64,
+    direct:u64, micro:u64, combined:u64, unchanged:u64,
+}
+impl GroupCounters {
+    fn applied(&self,m:Mode,modified:bool){
+        let c=match (m,modified) {
+            (Mode::Direct,_)=>&self.direct,
+            (Mode::Micro(_),true)=>&self.micro,
+            (Mode::Combined,true)=>&self.combined,
+            _=>&self.unchanged,
+        };
+        c.fetch_add(1,Ordering::Relaxed);
+    }
+    fn snapshot(&self,name:&'static str)->GroupSnapshot {
+        let n=|x:&AtomicU64|x.load(Ordering::Relaxed);
+        GroupSnapshot{name,connected:n(&self.connected),responses:n(&self.responses),no_response:n(&self.no_response),direct:n(&self.direct),micro:n(&self.micro),combined:n(&self.combined),unchanged:n(&self.unchanged)}
+    }
+}
+#[derive(Default)]
 struct Counters {
+    groups:[GroupCounters;4],
     accepted: AtomicU64, connected: AtomicU64, split: AtomicU64,
     writes: AtomicU64, errors: AtomicU64,
     pac_requests: AtomicU64, denied: AtomicU64,
@@ -116,11 +169,11 @@ impl Counters {
 pub struct LabStatus {
     active: bool, mode: u16, pac_url: String, proxy_address: String,
     accepted: u64, connected: u64, split: u64, writes: u64, errors: u64, message: String,
-    system_pac: bool, pac_message: String,
+    system_pac: bool, pac_message: String, scope: &'static str, groups: Vec<GroupSnapshot>,
     pac_requests: u64, denied: u64, bytes_up: u64, bytes_down: u64,
     responses: u64, no_response: u64, clean_eof: u64, recent: Vec<String>,
 }
-struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, system_pac: bool, pac_note: crate::system_pac::Note }
+struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, scope: Scope, system_pac: bool, pac_note: crate::system_pac::Note }
 #[derive(Default)]
 pub struct LabState(Mutex<Option<Runtime>>);
 impl LabState {
@@ -141,6 +194,8 @@ fn snapshot(r: Option<&Runtime>) -> LabStatus {
     LabStatus {
         active: r.is_some_and(|r| !r.job.is_finished()),
         mode: r.map_or(4, |r|r.mode),
+        scope: r.map_or(Scope::YouTube, |r|r.scope).id(),
+        groups: GROUP_NAMES.iter().enumerate().map(|(i,&name)|r.map_or_else(||GroupCounters::default().snapshot(name),|r|r.stats.groups[i].snapshot(name))).collect(),
         pac_url: format!("http://127.0.0.1:{PORT}/proxy.pac"),
         proxy_address: format!("127.0.0.1:{PORT}"),
         accepted: r.map_or(0,|r|load(&r.stats.accepted)),
@@ -210,31 +265,38 @@ async fn write_up(dst: &mut TcpStream, bytes: &[u8], stats: &Counters) -> io::Re
     Ok(())
 }
 
-async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters, label: &str) -> std::io::Result<()> {
-    if m == Mode::Direct { return Ok(()); }
+async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters, label: &str, g:&GroupCounters) -> std::io::Result<()> {
+    if m == Mode::Direct {
+        g.applied(m,false);
+        stats.event(format!("{label}: applied=Direct (unchanged stream)"));
+        return Ok(());
+    }
     let first = src.read_u8().await.map_err(|e|stage("client first byte",e))?;
-    if first != 22 { stats.event(format!("{label}: non-TLS first byte")); return write_up(dst,&[first],stats).await; }
+    if first != 22 { stats.event(format!("{label}: applied=unchanged (non-TLS first byte)")); write_up(dst,&[first],stats).await?; g.applied(m,false); return Ok(()); }
     let mut header = [first,0,0,0,0];
     src.read_exact(&mut header[1..]).await.map_err(|e|stage("client TLS header",e))?;
     let len = u16::from_be_bytes([header[3],header[4]]) as usize;
-    if header[1] != 3 || !(2..=16384).contains(&len) { stats.event(format!("{label}: unrecognized TLS header")); return write_up(dst,&header,stats).await; }
+    if header[1] != 3 || !(2..=16384).contains(&len) { stats.event(format!("{label}: applied=unchanged (unrecognized TLS header)")); write_up(dst,&header,stats).await?; g.applied(m,false); return Ok(()); }
     let mut b = header.to_vec();
     b.resize(5+len,0);
     src.read_exact(&mut b[5..]).await.map_err(|e|stage("client TLS record",e))?;
     let parts = plan(&b,host,m);
-    stats.event(format!("{label}: ClientHello {} B, SNI match={}, writes={}",b.len(),sni(&b).is_some_and(|(_,name)|name.eq_ignore_ascii_case(host)),parts.len()));
     let modified = parts.len()>1;
+    let applied=if modified {mode_label(m)} else {"unchanged".into()};
+    stats.event(format!("{label}: ClientHello {} B, SNI match={}, planned={}, writes={}",b.len(),sni(&b).is_some_and(|(_,name)|name.eq_ignore_ascii_case(host)),applied,parts.len()));
     for (i,p) in parts.iter().enumerate() {
         // Combined SNI uses short pacing on distinct writes; micro uses valid TLS records.
-        if i>0 && (!media(host) || m == Mode::Combined) { tokio::time::sleep(Duration::from_millis(20)).await; }
+        if i>0 && m == Mode::Combined { tokio::time::sleep(Duration::from_millis(20)).await; }
         write_up(dst,p,stats).await?;
         if modified { stats.writes.fetch_add(1,Ordering::Relaxed); }
     }
     if modified { stats.split.fetch_add(1,Ordering::Relaxed); }
+    g.applied(m,modified);
+    stats.event(format!("{label}: applied={applied}; writes completed={}",parts.len()));
     Ok(())
 }
 // Count bytes as they actually flow; copy_bidirectional only reports totals on success.
-async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool) -> io::Result<()>
+async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool,g:&GroupCounters) -> io::Result<()>
 where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
     let mut buf=[0u8;16384];
     loop {
@@ -245,6 +307,7 @@ where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
         }
         if down && !seen.swap(true,Ordering::Relaxed) {
             stats.responses.fetch_add(1,Ordering::Relaxed);
+            g.responses.fetch_add(1,Ordering::Relaxed);
             let kind=match buf[0] {22=>"TLS handshake",21=>"TLS alert",23=>"TLS appdata",_=>"other"};
             stats.event(format!("{label}: first server response {kind}, {n} B"));
         }
@@ -253,7 +316,7 @@ where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
     }
 }
 
-async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io::Result<()> {
+async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<Counters>) -> std::io::Result<()> {
     let head = timeout(Duration::from_secs(8),read_head(&mut client)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"proxy header timeout"))?.map_err(|e|stage("proxy header",e))?;
     let mut fields = head.lines().next().unwrap_or("").split_whitespace();
     let method = fields.next().unwrap_or("");
@@ -272,8 +335,9 @@ async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io
     stats.accepted.fetch_add(1,Ordering::Relaxed);
     let id=stats.next_id.fetch_add(1,Ordering::Relaxed)+1;
     let label=format!("#{} {}",id,group(&host));
-    let m=if host==CONTROL_HOST {Mode::Direct} else {m};
-    stats.event(format!("{label}: CONNECT {m:?}"));
+    let g=&stats.groups[group_index(&host)];
+    let m=effective(&host,selected,scope);
+    stats.event(format!("{label}: CONNECT selected={}, scope={}, planned={}",mode_label(selected),scope.id(),mode_label(m)));
     let upstream = timeout(Duration::from_secs(12), async {
         let addresses = tokio::net::lookup_host((host.as_str(),443)).await?;
         let mut last = std::io::Error::new(std::io::ErrorKind::NotConnected,"No public upstream");
@@ -299,18 +363,19 @@ async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io
     client.set_nodelay(true)?;
     stats.connected.fetch_add(1,Ordering::Relaxed);
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
+    g.connected.fetch_add(1,Ordering::Relaxed);
     let family=upstream.peer_addr().map(|a|if a.is_ipv4() {"IPv4"} else {"IPv6"}).unwrap_or("?");
     stats.event(format!("{label}: TCP connected ({family})"));
     let seen=std::sync::atomic::AtomicBool::new(false);
     let result=async {
-        timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats,&label)).await
+        timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats,&label,g)).await
             .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"initial TLS timeout"))??;
         let (cr,cw)=client.split();
         let (ur,uw)=upstream.split();
-        tokio::try_join!(relay(cr,uw,false,&stats,&label,&seen),relay(ur,cw,true,&stats,&label,&seen))?;
+        tokio::try_join!(relay(cr,uw,false,&stats,&label,&seen,g),relay(ur,cw,true,&stats,&label,&seen,g))?;
         Ok::<(),io::Error>(())
     }.await;
-    if !seen.load(Ordering::Relaxed) { stats.no_response.fetch_add(1,Ordering::Relaxed); }
+    if !seen.load(Ordering::Relaxed) { stats.no_response.fetch_add(1,Ordering::Relaxed); g.no_response.fetch_add(1,Ordering::Relaxed); }
     match &result {
         Ok(()) => { stats.clean_eof.fetch_add(1,Ordering::Relaxed); stats.event(format!("{label}: EOF, server response={}",seen.load(Ordering::Relaxed))); }
         Err(e) => stats.event(format!("{label}: {e}")),
@@ -336,10 +401,11 @@ pub async fn dpi_lab_stop(app: AppHandle) -> LabStatus {
     dpi_lab_status(app).await
 }
 #[tauri::command]
-pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<bool>) -> Result<LabStatus,String> {
+pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<bool>, scope:Option<String>) -> Result<LabStatus,String> {
     let _mode=crate::dpi_reference::MODE_LOCK.lock().await;
     if app.state::<crate::dpi_reference::ReferenceState>().active().await {return Err("Сначала останови эталонный движок.".into());}
     let m = mode(strategy)?;
+    let scope=Scope::parse(scope.as_deref().unwrap_or("youtube"))?;
     let state = app.state::<LabState>();
     let mut r = state.0.lock().await;
     if r.as_ref().is_some_and(|r|!r.job.is_finished()) { return Err("Сначала выключи текущий режим.".into()); }
@@ -382,7 +448,7 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
                         if sessions.len()>=MAX_SESSIONS { drop(socket); continue; }
                         let s=task_stats.clone();
                         sessions.spawn(async move {
-                            if let Err(e)=handle(socket,m,s.clone()).await { s.errors.fetch_add(1,Ordering::Relaxed); s.event(format!("Connection error: {e}")); }
+                            if let Err(e)=handle(socket,m,scope,s.clone()).await { s.errors.fetch_add(1,Ordering::Relaxed); s.event(format!("Connection error: {e}")); }
                         });
                     }
                     Err(_) => { task_stats.reason("Ошибка локального слушателя."); break; }
@@ -392,7 +458,7 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
         sessions.shutdown().await;
         drop(guard);
     });
-    *r=Some(Runtime{job,stats,mode:strategy,system_pac,pac_note});
+    *r=Some(Runtime{job,stats,mode:strategy,scope,system_pac,pac_note});
     Ok(snapshot(r.as_ref()))
 }
 
@@ -412,13 +478,41 @@ mod tests {
         record(&[22,3,1],&hs)
     }
     #[test] fn micro_preserves_handshake() {
-        let h=hello("r1.googlevideo.com");
-        for size in [2,4,8,16] {
-            let p=plan(&h,"r1.googlevideo.com",Mode::Micro(size));
-            assert!(p.len()>1);
-            assert!(p.iter().all(|r|r.len()-5<=size && be16(r,3)==Some(r.len()-5)));
-            assert_eq!(p.iter().flat_map(|r|r[5..].iter().copied()).collect::<Vec<_>>(),h[5..]);
+        // Add an ordinary padding extension to model a large desktop ClientHello.
+        for host in ["r1.googlevideo.com","www.youtube.com","discord.com"] {
+            let mut h=hello(host);
+            let ext_pos=50;
+            let old_ext=be16(&h,ext_pos).unwrap();
+            let padding=2100usize;
+            h.extend([0,21]); h.extend((padding as u16).to_be_bytes()); h.resize(h.len()+padding,0);
+            let ext=((old_ext+padding+4) as u16).to_be_bytes();
+            h[ext_pos..ext_pos+2].copy_from_slice(&ext);
+            let hs=h.len()-9; h[6]=(hs>>16) as u8; h[7]=(hs>>8) as u8; h[8]=hs as u8;
+            let record_len=((h.len()-5) as u16).to_be_bytes(); h[3..5].copy_from_slice(&record_len);
+            assert_eq!(sni(&h).map(|(_,s)|s),Some(host));
+            for size in [2,4,8,16,32,64,128,256,512,1024] {
+                assert_eq!(mode(size as u16).unwrap(),Mode::Micro(size));
+                let p=plan(&h,host,Mode::Micro(size));
+                assert!(p.len()>1);
+                assert!(p.iter().all(|r|r.len()-5<=size && be16(r,3)==Some(r.len()-5)));
+                assert_eq!(p.iter().flat_map(|r|r[5..].iter().copied()).collect::<Vec<_>>(),h[5..]);
+            }
         }
+        let h=hello("www.youtube.com");
+        assert_eq!(plan(&h,"www.youtube.com",Mode::Micro(1024)),vec![h]);
+    }
+    #[test] fn scope_is_explicit() {
+        let m=Mode::Micro(256);
+        assert_eq!(effective("www.youtube.com",m,Scope::YouTube),m);
+        assert_eq!(effective("r1.googlevideo.com",m,Scope::YouTube),m);
+        assert_eq!(effective("discord.com",m,Scope::YouTube),Mode::Direct);
+        assert_eq!(effective("www.youtube.com",m,Scope::Legacy),Mode::Combined);
+        assert_eq!(effective("www.youtube.com",m,Scope::Media),Mode::Direct);
+        assert_eq!(effective("discord.com",m,Scope::Discord),m);
+        assert_eq!(effective("discord.com",m,Scope::All),m);
+        assert_eq!(effective(CONTROL_HOST,m,Scope::All),Mode::Direct);
+        assert_eq!(effective("unrelated.example",m,Scope::All),Mode::Direct);
+        assert!(mode(2048).is_err());
     }
     #[test] fn combined_preserves_handshake() {
         let h=hello("discord.com"); let p=plan(&h,"discord.com",Mode::Combined);

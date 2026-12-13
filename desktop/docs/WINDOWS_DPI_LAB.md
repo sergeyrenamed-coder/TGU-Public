@@ -126,3 +126,20 @@ not WinHTTP global settings, and does not modify VPN configuration or firewall.
 It does not improve the actual TLS strategy. Apps ignoring system PAC and UDP
 are outside scope. Proxy settings changes are not atomic against external apps;
 this is an experimental feature and must be tested on a non-managed Windows PC.
+
+## Stage 3.2 — TLS scope and size comparison
+
+TLS Micro now offers 2/4/8/16/32/64/128/256/512/1024-byte record payloads.
+Select an explicit scope: whole YouTube (including GoogleVideo), media only,
+Discord only, both, or legacy (media Micro, other targets Combined SNI).
+In non-legacy scopes, out-of-scope targets pass unchanged. Direct and Combined
+are independent of scope; the example.com control is always unmodified.
+The lab default selection is 128 B / whole YouTube, not a proven optimal mode.
+The log distinguishes selected, planned and completed actual writes. A record
+smaller than the chunk or an unrecognized/mismatched ClientHello is unchanged.
+Micro uses consistent pacing (no artificial inter-write sleep) across groups.
+Per-group counters separate first upstream response from ended-without-response;
+pending connections are excluded from the displayed response percentage. A TLS
+alert also counts as a response, not as success. Compare with real playback and
+reopen the browser between tests. No changes to the system PAC implementation,
+packet reference backend or Telegram Direct.

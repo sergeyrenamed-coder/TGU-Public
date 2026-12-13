@@ -8,7 +8,8 @@ type Section = "overview" | "diagnostics" | "settings" | "account" | "about" | "
 type ReferenceProfile = { id: string; label: string; description: string };
 type ReferenceStatus = { active: boolean; available: boolean; directory: string; bundle: string; profiles: ReferenceProfile[]; strategy: string | null; message: string; exit_code: number | null; output: string };
 type HttpsCheck = { name: string; elapsed_ms: number; http_status: number | null; error: string | null };
-type LabStatus = { system_pac: boolean; pac_message: string; active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string; pac_requests: number; denied: number; bytes_up: number; bytes_down: number; responses: number; no_response: number; clean_eof: number; recent: string[] };
+type GroupSnapshot = { name:string; connected:number; responses:number; no_response:number; direct:number; micro:number; combined:number; unchanged:number };
+type LabStatus = { scope:string; groups:GroupSnapshot[]; system_pac: boolean; pac_message: string; active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string; pac_requests: number; denied: number; bytes_up: number; bytes_down: number; responses: number; no_response: number; clean_eof: number; recent: string[] };
 type DpiProbe = { platform: string; status: string; windivert_dll_found: boolean; windivert_driver_found: boolean; driver_opened: boolean; resource_directory: string; win32_error: number | null; message: string };
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
 type RnmdOrder = { id: string; product_code: string; status: string; currency: string; amount_minor: number; created_at: string };
@@ -93,7 +94,8 @@ function App() {
   const [dpiProbe, setDpiProbe] = useState<DpiProbe | null>(null);
   const [dpiBusy, setDpiBusy] = useState(false);
   const [lab, setLab] = useState<LabStatus | null>(null);
-  const [strategy, setStrategy] = useState(4);
+  const [strategy, setStrategy] = useState(128);
+  const [microScope,setMicroScope] = useState("youtube");
   const [useSystemPac, setUseSystemPac] = useState(false);
   const [pacRecovery, setPacRecovery] = useState("");
   useEffect(() => {
@@ -136,7 +138,7 @@ function App() {
   }, [section]);
   async function toggleLab() {
     setLabBusy(true); setLabError(null);
-    try { setLab(await (lab?.active ? invoke<LabStatus>("dpi_lab_stop") : invoke<LabStatus>("dpi_lab_start", { strategy, systemPac: useSystemPac }))); }
+    try { setLab(await (lab?.active ? invoke<LabStatus>("dpi_lab_stop") : invoke<LabStatus>("dpi_lab_start", { strategy, systemPac: useSystemPac, scope: microScope }))); }
     catch (error) { setLabError(String(error)); }
     finally { setLabBusy(false); }
   }
@@ -413,7 +415,9 @@ function App() {
           </section>
           <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || refBusy || reference?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
-            <label className="form-field"><span>Стратегия (Discord и остальные целевые TLS: Combined SNI)</span><select disabled={lab?.active || labBusy} value={strategy} onChange={e => setStrategy(Number(e.target.value))}><option value={0}>Direct (контроль)</option>{[2,4,8,16].map(n => <option key={n} value={n}>TLS Micro {n} B · GoogleVideo</option>)}<option value={104}>Combined SNI · все целевые домены</option></select></label>
+            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}><option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option></select></label>
+            <label className="form-field"><span>Область TLS Micro</span><select disabled={lab?.active || labBusy || strategy===0 || strategy===104} value={lab?.active ? lab.scope : microScope} onChange={e=>setMicroScope(e.target.value)}><option value="youtube">Весь YouTube (включая GoogleVideo)</option><option value="media">Только GoogleVideo</option><option value="discord">Только Discord</option><option value="all">YouTube + Discord</option><option value="legacy">Старый режим: GoogleVideo Micro, остальные Combined</option></select></label>
+            <p>В новых областях остальные целевые домены идут без фрагментации. example.com всегда Direct. Режимы Direct и Combined не зависят от области Micro.</p>
             <label className="form-field"><span><input type="checkbox" checked={lab?.active ? lab.system_pac : useSystemPac} disabled={lab?.active || labBusy} onChange={e=>setUseSystemPac(e.target.checked)}/> Подключать системный PAC Windows</span></label>
             <p>{lab?.active ? lab.system_pac ? "Системный PAC: включён. Открой обычный браузер." : "Режим отдельного браузера." : "Системный PAC необязателен. Перед включением отключи INCY/Happ и другие системные прокси."}</p>
             {lab?.pac_message && <p>{lab.pac_message}</p>}
@@ -421,7 +425,7 @@ function App() {
             <p>Без системного PAC: отдельный тестовый профиль, PAC URL <code>http://127.0.0.1:18439/proxy.pac</code>. Команда запуска — в WINDOWS_DPI_LAB.md.</p>
             <p>Контроль: открой https://example.com в тестовом браузере. Он проходит через тот же прокси, но без TLS-фрагментации. Затем проверь YouTube и Discord Web.</p>
             <p>Системный PAC действует только для приложений, которые его поддерживают. UDP и нативный Discord пока не подтверждены. Остальные сайты DIRECT.</p>
-            {lab && <><dl className="direct-details"><div><dt>CONNECT</dt><dd>{lab.accepted}</dd></div><div><dt>Upstream</dt><dd>{lab.connected}</dd></div><div><dt>TLS split</dt><dd>{lab.split}</dd></div><div><dt>Записей в сокет</dt><dd>{lab.writes}</dd></div><div><dt>Ошибки</dt><dd>{lab.errors}</dd></div><div><dt>PAC запросы / отказано</dt><dd>{lab.pac_requests} / {lab.denied}</dd></div><div><dt>Ответ сервера / без ответа</dt><dd>{lab.responses} / {lab.no_response}</dd></div><div><dt>Чистый EOF</dt><dd>{lab.clean_eof}</dd></div><div><dt>Трафик ↑ / ↓</dt><dd>{formatBytes(lab.bytes_up)} / {formatBytes(lab.bytes_down)}</dd></div></dl><p>{lab.message}</p><details open><summary>Последние события ({lab.recent.length})</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontSize:"12px",lineHeight:"1.6"}}>{lab.recent.join("\n")}</pre><button type="button" className="button secondary" onClick={() => void navigator.clipboard.writeText(lab.recent.join("\n")).catch(() => setLabError("Не удалось скопировать журнал."))}>Копировать журнал</button></details></>}
+            {lab && <><dl className="direct-details"><div><dt>CONNECT</dt><dd>{lab.accepted}</dd></div><div><dt>Upstream</dt><dd>{lab.connected}</dd></div><div><dt>TLS split</dt><dd>{lab.split}</dd></div><div><dt>Записей в сокет</dt><dd>{lab.writes}</dd></div><div><dt>Ошибки</dt><dd>{lab.errors}</dd></div><div><dt>PAC запросы / отказано</dt><dd>{lab.pac_requests} / {lab.denied}</dd></div><div><dt>Ответ сервера / без ответа</dt><dd>{lab.responses} / {lab.no_response}</dd></div><div><dt>Чистый EOF</dt><dd>{lab.clean_eof}</dd></div><div><dt>Трафик ↑ / ↓</dt><dd>{formatBytes(lab.bytes_up)} / {formatBytes(lab.bytes_down)}</dd></div></dl><p>{lab.message}</p><div className="panel-heading"><div><h3>Ответы по группам</h3><p>Доля ответов среди завершившихся ожиданий первого ответа; не подтверждает TLS или воспроизведение.</p></div></div>{lab.groups.map(g=>{const resolved=g.responses+g.no_response;return <div className="diagnostic-row" key={g.name}><div><b>{g.name}</b><small>Micro {g.micro} · Combined {g.combined} · Direct {g.direct} · без изменения {g.unchanged}</small><small>Ответ {g.responses} · без ответа {g.no_response} · ожидают {Math.max(0,g.connected-resolved)}</small></div><strong>{resolved?Math.round(g.responses/resolved*100)+"%":"—"}</strong></div>})}<details open><summary>Последние события ({lab.recent.length})</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere",fontSize:"12px",lineHeight:"1.6"}}>{lab.recent.join("\n")}</pre><button type="button" className="button secondary" onClick={() => void navigator.clipboard.writeText(lab.recent.join("\n")).catch(() => setLabError("Не удалось скопировать журнал."))}>Копировать журнал</button></details></>}
             {labError && <p role="alert">{labError}</p>}
           </section>
           <section className="panel settings-panel">
