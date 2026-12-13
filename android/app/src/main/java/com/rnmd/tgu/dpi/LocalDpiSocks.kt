@@ -318,12 +318,10 @@ internal class LocalDpiSocks(
         val effectiveMode = diagnosticMode ?: splitOffset
         val window = if (port == 443 && nativeMode(effectiveMode)) NativeDpiCore.Window(remote) else null
         fun releaseWindow() {
-            if (window?.release() == true) {
-                nativeReleased.incrementAndGet()
-                nativeLast.set(window.describe())
-            } else if (window?.releaseFailed == true) {
-                nativeReleaseErrors.incrementAndGet()
-                nativeLast.set(window.describe())
+            if (window == null) return
+            when (window.release()) {
+                1 -> { nativeReleased.incrementAndGet(); nativeLast.set(window.describe()) }
+                -1 -> { nativeReleaseErrors.incrementAndGet(); nativeLast.set(window.describe()) }
             }
         }
         try {

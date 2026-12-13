@@ -84,7 +84,7 @@ jobs:
       - name: Native loopback tests
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror app/src/main/cpp/socket_test.cpp -pthread -o "$RUNNER_TEMP/rnmd-native-test"
-          "$RUNNER_TEMP/rnmd-native-test"
+          timeout 20s "$RUNNER_TEMP/rnmd-native-test"
 
       - name: Build APK and run unit tests
         run: gradle --no-daemon --stacktrace :app:assembleDebug :app:testDebugUnitTest

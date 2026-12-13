@@ -12,8 +12,6 @@ internal object NativeDpiCore {
     class Window(private val socket: Socket) {
         @Volatile var applied = false
             private set
-        @Volatile var releaseFailed = false
-            private set
         private var attemptedRelease = false
         private var error = 0
         private var actual = 0
@@ -32,16 +30,16 @@ internal object NativeDpiCore {
 
         // Raising the clamp does not renegotiate the SYN window scale.
         // This is a conservative post-handshake cap, not an exact reset to defaults.
-        @Synchronized fun release(): Boolean {
-            if (!applied || attemptedRelease) return false
+        @Synchronized fun release(): Int {
+            if (!applied || attemptedRelease) return 0
             attemptedRelease = true
             return try {
                 ParcelFileDescriptor.fromSocket(socket).use { fd ->
                     val result = setWindow(fd.fd, 65535)
-                    if (result <= 0) { error = result; releaseFailed = true; false }
-                    else { actual = result; true }
+                    if (result <= 0) { error = result; -1 }
+                    else { actual = result; 1 }
                 }
-            } catch (_: Exception) { error = -1; releaseFailed = true; false }
+            } catch (_: Exception) { error = -1; -1 }
         }
 
         @Synchronized fun describe(): String {
