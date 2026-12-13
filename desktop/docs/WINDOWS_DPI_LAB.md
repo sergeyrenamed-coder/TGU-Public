@@ -143,3 +143,35 @@ pending connections are excluded from the displayed response percentage. A TLS
 alert also counts as a response, not as success. Compare with real playback and
 reopen the browser between tests. No changes to the system PAC implementation,
 packet reference backend or Telegram Direct.
+
+## Stage 3.3 — RNMD DoubleSplit (native experimental)
+
+Select RNMD DoubleSplit (mode 200) in TLS Lab. This fixed profile uses 128-byte
+TLS record payloads, and splits the resulting initial stream into TCP segments
+of at most 64 payload bytes within each supported intercepted packet. This is
+not a claim about physical wire packets or success on any ISP. Use the existing
+system PAC and scope selector, or the explicit browser profile. Launch TGU as
+administrator with the official bundled WinDivert DLL/driver. Stop Zapret and
+other packet engines. No external winws2 process is used by this profile.
+
+Each validated initial ClientHello opens a WinDivert NETWORK handle matching
+only the exact local/remote IP and TCP port tuple of the already connected
+proxy socket. Only the initial transformed stream sequence range is segmented;
+retransmissions in that range are handled the same way. Later data is passed
+through. On first upstream response, timeout, cancellation or socket termination,
+receive is shut down, pending packets are drained and the handle closed. The
+first-response timeout is 12 seconds for this mode. IPv4 DF packets without IP
+options and basic IPv6 TCP packets are supported; unusual headers, fragmented
+packets, authenticated TCP options, and unsupported address families are not
+modified. Packet checksums are recalculated via WinDivert. No TLS termination,
+remote relay, arbitrary global packet filter or modification of other flows.
+
+Counters: attached flows, captured packets, successfully split originals,
+successfully injected split pieces, passed originals, unsupported layouts and
+WinDivert errors. The Group DoubleSplit count records completed TLS writes,
+not proof of packet splitting. Inspect both counters and actual playback. The
+preflight checks driver access, not packet correctness on Windows. Unit tests
+cover TLS payload preservation, packet payload/sequence/flags, wraparound,
+retransmission range and filter scoping. Verify Windows runtime in a test
+network before considering any stable release. System PAC and license cleanup
+remain as before. No Android or Telegram Direct changes.

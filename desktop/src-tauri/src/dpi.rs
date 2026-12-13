@@ -77,7 +77,7 @@ mod native {
     }
 }
 
-fn probe() -> Result<DpiProbeStatus, String> {
+pub(crate) fn probe() -> Result<DpiProbeStatus, String> {
     let root = runtime_directory()?;
     let (dll, driver) = components(&root);
     let mut result = DpiProbeStatus {

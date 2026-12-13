@@ -10,6 +10,7 @@ mod settings;
 mod diagnostics;
 mod dpi;
 mod dpi_lab;
+mod double_split;
 mod dpi_reference;
 mod system_pac;
 
