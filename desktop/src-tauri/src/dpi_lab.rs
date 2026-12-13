@@ -1,11 +1,12 @@
 //! Explicit loopback CONNECT/PAC test transport. No transparent interception or MITM.
 use serde::Serialize;
-use std::{sync::{Arc, Mutex as StdMutex, atomic::{AtomicU64, Ordering}}, time::Duration};
+use std::{collections::VecDeque, io, sync::{Arc, Mutex as StdMutex, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tauri::{AppHandle, Manager};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Mutex, task::{JoinHandle, JoinSet}, time::{timeout, interval, MissedTickBehavior}};
 
 const MAX_SESSIONS: usize = 96;
 const PORT: u16 = 18439;
+const CONTROL_HOST: &str = "example.com";
 const HOSTS: &[&str] = &["youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtubei.googleapis.com", "youtube.googleapis.com", "discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media"];
 
 fn domain(host: &str, suffix: &str) -> bool {
@@ -13,6 +14,12 @@ fn domain(host: &str, suffix: &str) -> bool {
 }
 fn allowed(host: &str) -> bool { HOSTS.iter().any(|d| domain(host, d)) }
 fn media(host: &str) -> bool { domain(host, "googlevideo.com") }
+fn group(host: &str) -> &'static str {
+    if host == CONTROL_HOST { "CONTROL" }
+    else if media(host) { "GoogleVideo" }
+    else if host.starts_with("discord") || ["discord.com","discordapp.com","discordapp.net","discord.gg","discord.media"].iter().any(|d|domain(host,d)) { "Discord" }
+    else { "YouTube" }
+}
 
 fn be16(b: &[u8], p: usize) -> Option<usize> {
     Some(u16::from_be_bytes(b.get(p..p+2)?.try_into().ok()?) as usize)
@@ -89,15 +96,28 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
 struct Counters {
     accepted: AtomicU64, connected: AtomicU64, split: AtomicU64,
     writes: AtomicU64, errors: AtomicU64,
+    pac_requests: AtomicU64, denied: AtomicU64,
+    bytes_up: AtomicU64, bytes_down: AtomicU64,
+    responses: AtomicU64, no_response: AtomicU64, clean_eof: AtomicU64,
+    next_id: AtomicU64,
+    recent: StdMutex<VecDeque<String>>,
     reason: StdMutex<String>,
 }
 impl Counters {
     fn reason(&self, s: &str) { if let Ok(mut r)=self.reason.lock() { *r=s.into(); } }
+    fn event(&self, text: String) {
+        if let Ok(mut list)=self.recent.lock() {
+            if list.len() >= 40 { list.pop_front(); }
+            list.push_back(text);
+        }
+    }
 }
 #[derive(Serialize)]
 pub struct LabStatus {
     active: bool, mode: u16, pac_url: String, proxy_address: String,
     accepted: u64, connected: u64, split: u64, writes: u64, errors: u64, message: String,
+    pac_requests: u64, denied: u64, bytes_up: u64, bytes_down: u64,
+    responses: u64, no_response: u64, clean_eof: u64, recent: Vec<String>,
 }
 struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16 }
 #[derive(Default)]
@@ -126,18 +146,26 @@ fn snapshot(r: Option<&Runtime>) -> LabStatus {
         split: r.map_or(0,|r|load(&r.stats.split)),
         writes: r.map_or(0,|r|load(&r.stats.writes)),
         errors: r.map_or(0,|r|load(&r.stats.errors)),
+        pac_requests: r.map_or(0,|r|load(&r.stats.pac_requests)),
+        denied: r.map_or(0,|r|load(&r.stats.denied)),
+        bytes_up: r.map_or(0,|r|load(&r.stats.bytes_up)),
+        bytes_down: r.map_or(0,|r|load(&r.stats.bytes_down)),
+        responses: r.map_or(0,|r|load(&r.stats.responses)),
+        no_response: r.map_or(0,|r|load(&r.stats.no_response)),
+        clean_eof: r.map_or(0,|r|load(&r.stats.clean_eof)),
+        recent: r.and_then(|r|r.stats.recent.lock().ok().map(|q|q.iter().rev().cloned().collect())).unwrap_or_default(),
         message: r.and_then(|r|r.stats.reason.lock().ok().map(|s|s.clone())).unwrap_or("Не запущено.".into()),
     }
 }
 
 fn pac() -> String {
     let tests = HOSTS.iter().map(|d| format!("host === \"{d}\" || dnsDomainIs(host, \".{d}\")")).collect::<Vec<_>>().join(" || ");
-    format!("function FindProxyForURL(url, host) {{ host=host.toLowerCase(); if ({tests}) return \"PROXY 127.0.0.1:{PORT}\"; return \"DIRECT\"; }}")
+    format!("function FindProxyForURL(url, host) {{ host=host.toLowerCase(); if (host === \"{CONTROL_HOST}\" || {tests}) return \"PROXY 127.0.0.1:{PORT}\"; return \"DIRECT\"; }}")
 }
 fn authority(s: &str) -> Option<String> {
     let (host, port) = s.rsplit_once(':')?;
     let host = host.to_ascii_lowercase();
-    if port != "443" || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') || !allowed(&host) { return None; }
+    if port != "443" || host.len() > 253 || !host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-') || (!allowed(&host) && host != CONTROL_HOST) { return None; }
     Some(host)
 }
 fn public_ip(ip: std::net::IpAddr) -> bool {
@@ -162,43 +190,80 @@ async fn read_head(s: &mut TcpStream) -> std::io::Result<String> {
     }
     Err(std::io::ErrorKind::InvalidData.into())
 }
-async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters) -> std::io::Result<()> {
+fn stage(label: &str, e: io::Error) -> io::Error {
+    io::Error::new(e.kind(),format!("{label}: {e}; kind={:?}; win32={:?}",e.kind(),e.raw_os_error()))
+}
+
+async fn write_up(dst: &mut TcpStream, bytes: &[u8], stats: &Counters) -> io::Result<()> {
+    dst.write_all(bytes).await.map_err(|e|stage("upstream write",e))?;
+    stats.bytes_up.fetch_add(bytes.len() as u64,Ordering::Relaxed);
+    Ok(())
+}
+
+async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters, label: &str) -> std::io::Result<()> {
     if m == Mode::Direct { return Ok(()); }
-    let first = src.read_u8().await?;
-    if first != 22 { return dst.write_all(&[first]).await; }
+    let first = src.read_u8().await.map_err(|e|stage("client first byte",e))?;
+    if first != 22 { stats.event(format!("{label}: non-TLS first byte")); return write_up(dst,&[first],stats).await; }
     let mut header = [first,0,0,0,0];
-    src.read_exact(&mut header[1..]).await?;
+    src.read_exact(&mut header[1..]).await.map_err(|e|stage("client TLS header",e))?;
     let len = u16::from_be_bytes([header[3],header[4]]) as usize;
-    if header[1] != 3 || !(2..=16384).contains(&len) { return dst.write_all(&header).await; }
+    if header[1] != 3 || !(2..=16384).contains(&len) { stats.event(format!("{label}: unrecognized TLS header")); return write_up(dst,&header,stats).await; }
     let mut b = header.to_vec();
     b.resize(5+len,0);
-    src.read_exact(&mut b[5..]).await?;
+    src.read_exact(&mut b[5..]).await.map_err(|e|stage("client TLS record",e))?;
     let parts = plan(&b,host,m);
+    stats.event(format!("{label}: ClientHello {} B, SNI match={}, writes={}",b.len(),sni(&b).is_some_and(|(_,name)|name.eq_ignore_ascii_case(host)),parts.len()));
     let modified = parts.len()>1;
     for (i,p) in parts.iter().enumerate() {
         // Combined SNI uses short pacing on distinct writes; micro uses valid TLS records.
         if i>0 && (!media(host) || m == Mode::Combined) { tokio::time::sleep(Duration::from_millis(20)).await; }
-        dst.write_all(p).await?;
+        write_up(dst,p,stats).await?;
         if modified { stats.writes.fetch_add(1,Ordering::Relaxed); }
     }
     if modified { stats.split.fetch_add(1,Ordering::Relaxed); }
     Ok(())
 }
+// Count bytes as they actually flow; copy_bidirectional only reports totals on success.
+async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool) -> io::Result<()>
+where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
+    let mut buf=[0u8;16384];
+    loop {
+        let n=src.read(&mut buf).await.map_err(|e|stage(if down {"upstream read"} else {"client read"},e))?;
+        if n==0 {
+            dst.shutdown().await.map_err(|e|stage(if down {"client shutdown"} else {"upstream shutdown"},e))?;
+            return Ok(());
+        }
+        if down && !seen.swap(true,Ordering::Relaxed) {
+            stats.responses.fetch_add(1,Ordering::Relaxed);
+            let kind=match buf[0] {22=>"TLS handshake",21=>"TLS alert",23=>"TLS appdata",_=>"other"};
+            stats.event(format!("{label}: first server response {kind}, {n} B"));
+        }
+        dst.write_all(&buf[..n]).await.map_err(|e|stage(if down {"client write"} else {"upstream write"},e))?;
+        (if down {&stats.bytes_down} else {&stats.bytes_up}).fetch_add(n as u64,Ordering::Relaxed);
+    }
+}
+
 async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io::Result<()> {
-    let head = timeout(Duration::from_secs(8),read_head(&mut client)).await??;
+    let head = timeout(Duration::from_secs(8),read_head(&mut client)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"proxy header timeout"))?.map_err(|e|stage("proxy header",e))?;
     let mut fields = head.lines().next().unwrap_or("").split_whitespace();
     let method = fields.next().unwrap_or("");
     let target = fields.next().unwrap_or("");
     if method == "GET" && target == "/proxy.pac" {
+        stats.pac_requests.fetch_add(1,Ordering::Relaxed);
         let body = pac();
         let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
         return client.write_all(reply.as_bytes()).await;
     }
     let Some(host) = (if method == "CONNECT" { authority(target) } else { None }) else {
+        stats.denied.fetch_add(1,Ordering::Relaxed);
         client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         return Ok(());
     };
     stats.accepted.fetch_add(1,Ordering::Relaxed);
+    let id=stats.next_id.fetch_add(1,Ordering::Relaxed)+1;
+    let label=format!("#{} {}",id,group(&host));
+    let m=if host==CONTROL_HOST {Mode::Direct} else {m};
+    stats.event(format!("{label}: CONNECT {m:?}"));
     let upstream = timeout(Duration::from_secs(12), async {
         let addresses = tokio::net::lookup_host((host.as_str(),443)).await?;
         let mut last = std::io::Error::new(std::io::ErrorKind::NotConnected,"No public upstream");
@@ -213,15 +278,34 @@ async fn handle(mut client: TcpStream, m: Mode, stats: Arc<Counters>) -> std::io
     }).await;
     let mut upstream = match upstream {
         Ok(Ok(s)) => s,
-        _ => { client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?; return Err(std::io::ErrorKind::NotConnected.into()); }
+        result => {
+            let error=match result {Ok(Err(e))=>stage("DNS/TCP connect",e),_=>io::Error::new(io::ErrorKind::TimedOut,"DNS/TCP connect timeout")};
+            stats.event(format!("{label}: {error}"));
+            client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+            return Err(error);
+        }
     };
     upstream.set_nodelay(true)?;
     client.set_nodelay(true)?;
     stats.connected.fetch_add(1,Ordering::Relaxed);
     client.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await?;
-    timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats)).await??;
-    tokio::io::copy_bidirectional(&mut client,&mut upstream).await?;
-    Ok(())
+    let family=upstream.peer_addr().map(|a|if a.is_ipv4() {"IPv4"} else {"IPv6"}).unwrap_or("?");
+    stats.event(format!("{label}: TCP connected ({family})"));
+    let seen=std::sync::atomic::AtomicBool::new(false);
+    let result=async {
+        timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats,&label)).await
+            .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"initial TLS timeout"))??;
+        let (cr,cw)=client.split();
+        let (ur,uw)=upstream.split();
+        tokio::try_join!(relay(cr,uw,false,&stats,&label,&seen),relay(ur,cw,true,&stats,&label,&seen))?;
+        Ok::<(),io::Error>(())
+    }.await;
+    if !seen.load(Ordering::Relaxed) { stats.no_response.fetch_add(1,Ordering::Relaxed); }
+    match &result {
+        Ok(()) => { stats.clean_eof.fetch_add(1,Ordering::Relaxed); stats.event(format!("{label}: EOF, server response={}",seen.load(Ordering::Relaxed))); }
+        Err(e) => stats.event(format!("{label}: {e}")),
+    }
+    result
 }
 
 async fn authorized(app: &AppHandle, expected: Option<&str>) -> Result<String,String> {
@@ -272,7 +356,7 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16) -> Result<LabStatus,St
                         if sessions.len()>=MAX_SESSIONS { drop(socket); continue; }
                         let s=task_stats.clone();
                         sessions.spawn(async move {
-                            if handle(socket,m,s.clone()).await.is_err() { s.errors.fetch_add(1,Ordering::Relaxed); }
+                            if let Err(e)=handle(socket,m,s.clone()).await { s.errors.fetch_add(1,Ordering::Relaxed); s.event(format!("Connection error: {e}")); }
                         });
                     }
                     Err(_) => { task_stats.reason("Ошибка локального слушателя."); break; }
@@ -323,6 +407,10 @@ mod tests {
         assert!(authority("127.0.0.1:443").is_none());
         assert!(authority("discord.com:80").is_none());
         assert!(authority("DISCORD.COM:443").is_some());
+        assert_eq!(authority("example.com:443").as_deref(),Some(CONTROL_HOST));
+        assert!(authority("other.example.com:443").is_none());
+        assert!(pac().contains("example.com"));
+        assert!(!allowed(CONTROL_HOST));
         assert!(!public_ip("192.168.1.1".parse().unwrap()));
         assert!(!public_ip("::1".parse().unwrap()));
     }

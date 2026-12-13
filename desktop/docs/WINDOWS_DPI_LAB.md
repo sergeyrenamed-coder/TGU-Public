@@ -65,3 +65,6 @@ The relay is tied to the current TGU+ account, rechecked every 60 s; it stops on
 failed verification, sign-out or explicit tray exit. Stopping closes test tunnels.
 The local port is accessible to local processes but only allows the listed hosts.
 Transparent WinDivert redirection, native Discord and UDP/voice remain unimplemented.
+
+## Stage 2.1 — troubleshooting
+The PAC now also sends exactly example.com through the relay as an unmodified TCP control, independent of the selected strategy. Open https://example.com in the isolated browser, then https://www.youtube.com and https://discord.com/app. Reopen the browser between modes. The in-memory rolling journal keeps the last 40 connection-stage messages by service group (no raw hostnames, TLS payloads, credentials or URLs), distinguishes socket direction and Windows errors, and reports actual forwarded bytes and first upstream response classification. Clean EOF is counted separately from I/O failures. A response is not proof of successful TLS or video playback. Copy the journal for diagnosis. No transparent interception or new bypass strategy in this build.
