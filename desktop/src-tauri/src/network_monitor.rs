@@ -23,6 +23,7 @@ struct Shared {
     cycles: AtomicU64,
     latest: Mutex<Option<DiagnosticsSnapshot>>,
     history: Mutex<Vec<HistoryPoint>>,
+    mode: Mutex<String>,
     last_error: Mutex<Option<String>>,
     output_path: Mutex<Option<String>>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -47,6 +48,7 @@ pub struct NetworkMonitorView {
     pub latest: Option<DiagnosticsSnapshot>,
     pub last_error: Option<String>,
     pub history: Vec<HistoryPoint>,
+    pub mode: String,
 }
 
 fn read_lock<T: Clone + Default>(lock: &Mutex<T>) -> T {
@@ -64,6 +66,7 @@ fn view(shared: &Shared) -> NetworkMonitorView {
         latest: read_lock(&shared.latest),
         last_error: read_lock(&shared.last_error),
         history: read_lock(&shared.history),
+        mode: read_lock(&shared.mode),
     }
 }
 
@@ -76,7 +79,7 @@ fn export_path(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(dir.join("network-monitor.jsonl"))
 }
 
-fn append_snapshot(path: &PathBuf, snapshot: &DiagnosticsSnapshot) -> Result<(), String> {
+fn append_snapshot(path: &PathBuf, snapshot: &serde_json::Value) -> Result<(), String> {
     if let Ok(metadata) = fs::metadata(path) {
         if metadata.len() >= MAX_EXPORT_BYTES {
             let rotated = path.with_extension("jsonl.1");
@@ -134,9 +137,16 @@ pub fn network_monitor_start(
                 break;
             }
 
+            let lab = serde_json::to_value(crate::dpi_lab::dpi_lab_status(task_app.clone()).await).unwrap_or_default();
+            let reference = serde_json::to_value(crate::dpi_reference::dpi_reference_status(task_app.clone()).await).unwrap_or_default();
+            let mode = format!("DPI Lab: {}; Reference: {}", if lab["active"].as_bool() == Some(true) { format!("{} / {}", lab["mode"], lab["scope"]) } else { "off".into() }, if reference["active"].as_bool() == Some(true) { reference["strategy"].to_string() } else { "off".into() });
+            if let Ok(mut current) = shared.mode.lock() { *current = mode.clone(); }
             match diagnostics::diagnostics_run(task_app.clone()).await {
                 Ok(snapshot) => {
-                    match append_snapshot(&path, &snapshot) {
+                    let mut record = serde_json::to_value(&snapshot).unwrap_or_default();
+                    record["monitor_version"] = serde_json::json!("0.2");
+                    record["dpi_mode"] = serde_json::json!(mode);
+                    match append_snapshot(&path, &record) {
                         Ok(()) => {
                             shared.cycles.fetch_add(1, Ordering::SeqCst);
                             let mut point = HistoryPoint { timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
