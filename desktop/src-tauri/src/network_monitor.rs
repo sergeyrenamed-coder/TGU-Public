@@ -706,9 +706,12 @@ pub async fn network_monitor_run_once(app: AppHandle, state: State<'_, NetworkMo
     ensure_database(&app).await?;
     let mode = MonitorMode::parse(&mode)?;
     let profile = if mode == MonitorMode::Socks5 { Some(resolve_socks5_profile(&app, proxy_profile_id.as_deref())?) } else { None };
+    let runtime = state.inner.lock().await;
+    let keep_running = runtime.running && runtime.mode == mode;
     let _cycle_guard = state.cycle_lock.lock().await;
+    drop(runtime);
     run_cycle(&app, mode, profile.clone()).await?;
-    let snapshot = load_snapshot(&app, false, mode, profile.as_ref().map(|v| v.id.clone()), profile.as_ref().map(|v| v.name.clone())).await?;
+    let snapshot = load_snapshot(&app, keep_running, mode, profile.as_ref().map(|v| v.id.clone()), profile.as_ref().map(|v| v.name.clone())).await?;
     let _ = app.emit("network-monitor-update", snapshot.clone());
     Ok(snapshot)
 }
