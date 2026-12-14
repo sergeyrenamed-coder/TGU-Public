@@ -15,6 +15,7 @@ pub struct NetworkCheck {
     pub http_status: Option<u16>,
     pub elapsed_ms: u64,
     pub detail: String,
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -27,6 +28,7 @@ pub struct DcPortCheck {
     pub reachable: bool,
     pub elapsed_ms: u64,
     pub detail: String,
+    pub outcome: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -82,11 +84,25 @@ const NETWORK_HOSTS: &[&str] = &[
     "media.discordapp.net",
 ];
 
+fn classify_io(error: &std::io::Error) -> &'static str {
+    match error.raw_os_error() {
+        Some(10051 | 10065 | 101 | 113) => "no_route",
+        Some(10060) => "timeout",
+        _ => match error.kind() {
+            std::io::ErrorKind::ConnectionRefused => "refused",
+            std::io::ErrorKind::ConnectionReset => "reset",
+            std::io::ErrorKind::TimedOut => "timeout",
+            _ => "network_error",
+        }
+    }
+}
+
 async fn check_network_host(host: &'static str) -> NetworkCheck {
     let started = Instant::now();
     let tcp = timeout(TCP_TIMEOUT, TcpStream::connect((host, 443))).await;
     let tcp_443 = matches!(tcp, Ok(Ok(_)));
     if !tcp_443 {
+        let outcome = match &tcp { Err(_) => "timeout", Ok(Err(e)) => classify_io(e), _ => "ok" };
         let detail = match tcp {
             Err(_) => "TCP/443 timed out".to_string(),
             Ok(Err(error)) => format!("TCP/443 failed: {error}"),
@@ -99,6 +115,7 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
             http_status: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail,
+            outcome: outcome.into(),
         };
     }
 
@@ -118,6 +135,7 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
             http_status: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: format!("HTTP client error: {error}"),
+            outcome: "client_error".into(),
         },
     };
 
@@ -129,6 +147,7 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
             http_status: Some(response.status().as_u16()),
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: format!("TCP + TLS established; HTTP {}", response.status().as_u16()),
+            outcome: "http_response".into(),
         },
         Err(error) => NetworkCheck {
             host: host.into(),
@@ -137,6 +156,7 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
             http_status: None,
             elapsed_ms: started.elapsed().as_millis() as u64,
             detail: format!("TCP connected; TLS/HTTP failed: {error}"),
+            outcome: if error.is_timeout() { "timeout" } else { "tls_http_error" }.into(),
         },
     }
 }
@@ -144,6 +164,7 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
 async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
     let started = Instant::now();
     let result = timeout(TCP_TIMEOUT, TcpStream::connect((target.address, port))).await;
+    let outcome = match &result { Err(_) => "timeout", Ok(Err(e)) => classify_io(e), _ => "ok" };
     let (reachable, detail) = match result {
         Ok(Ok(_)) => (true, "TCP connection established".to_string()),
         Err(_) => (false, "Connection timed out".to_string()),
@@ -160,6 +181,7 @@ async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
         reachable,
         elapsed_ms: started.elapsed().as_millis() as u64,
         detail,
+        outcome: outcome.into(),
     }
 }
 
