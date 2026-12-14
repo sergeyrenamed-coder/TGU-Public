@@ -2,9 +2,10 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
+import { listen } from "@tauri-apps/api/event";
 import { Activity, Bookmark, ChevronRight, CircleHelp, ExternalLink, LayoutDashboard, LoaderCircle, Power, RefreshCw, Server, Settings, X, PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square } from "lucide-react";
 
-type Section = "overview" | "diagnostics" | "settings" | "account" | "about" | "dpi";
+type Section = "overview" | "diagnostics" | "network-monitor" | "settings" | "account" | "about" | "dpi";
 type ReferenceProfile = { id: string; label: string; description: string };
 type ReferenceStatus = { active: boolean; available: boolean; directory: string; bundle: string; profiles: ReferenceProfile[]; strategy: string | null; message: string; exit_code: number | null; output: string };
 type HttpsCheck = { name: string; elapsed_ms: number; http_status: number | null; error: string | null };
@@ -57,6 +58,16 @@ type DiagnosticsSnapshot = {
   dc_successes: number;
   dc_total: number;
 };
+type NetworkMonitorView = {
+  running: boolean;
+  interval_seconds: number;
+  targets: string;
+  storage_mode: string;
+  output_path: string | null;
+  cycles: number;
+  latest: DiagnosticsSnapshot | null;
+  last_error: string | null;
+};
 type DesktopSettings = {
   auto_failover_enabled: boolean;
   check_interval_seconds: number;
@@ -75,7 +86,8 @@ type DesktopSettings = {
 };
 const nav: { id: Section; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "overview", label: "Главная", icon: LayoutDashboard },
-  { id: "diagnostics", label: "Диагностика", icon: Activity }
+  { id: "diagnostics", label: "Диагностика", icon: Activity },
+  { id: "network-monitor", label: "Монитор сети", icon: Activity }
 ];
 const initialStatus: EngineStatus = {
   engine_ready: false, upstream_healthy: false, telegram_connected: false,
@@ -165,6 +177,8 @@ function App() {
   const [backendAvailable, setBackendAvailable] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
   const [diagnosticsRunning, setDiagnosticsRunning] = useState(false);
+  const [networkMonitor, setNetworkMonitor] = useState<NetworkMonitorView | null>(null);
+  const [networkMonitorBusy, setNetworkMonitorBusy] = useState(false);
   const [desktopSettings, setDesktopSettings] = useState<DesktopSettings | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
@@ -340,6 +354,56 @@ function App() {
     }
   }
 
+  async function refreshNetworkMonitor() {
+    try {
+      setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_status"));
+    } catch (error) {
+      setNotice({ kind: "error", text: `Не удалось получить состояние Network Monitor: ${String(error)}` });
+    }
+  }
+
+  async function startNetworkMonitor() {
+    setNetworkMonitorBusy(true);
+    try {
+      setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start"));
+      setNotice({ kind: "success", text: "RNMD Network Monitor запущен. Проверка всех целей выполняется каждые 10 секунд." });
+    } catch (error) {
+      setNotice({ kind: "error", text: `Не удалось запустить Network Monitor: ${String(error)}` });
+    } finally {
+      setNetworkMonitorBusy(false);
+    }
+  }
+
+  async function stopNetworkMonitor() {
+    setNetworkMonitorBusy(true);
+    try {
+      setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_stop"));
+      setNotice({ kind: "info", text: "RNMD Network Monitor остановлен." });
+    } catch (error) {
+      setNotice({ kind: "error", text: `Не удалось остановить Network Monitor: ${String(error)}` });
+    } finally {
+      setNetworkMonitorBusy(false);
+    }
+  }
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void invoke<NetworkMonitorView>("network_monitor_status").then(value => {
+      if (!disposed) setNetworkMonitor(value);
+    }).catch(() => {});
+    void listen<NetworkMonitorView>("network-monitor-update", event => {
+      setNetworkMonitor(event.payload);
+    }).then(stop => {
+      if (disposed) stop();
+      else unlisten = stop;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
   useEffect(() => {
     void refreshStatus();
     void loadSettings();
@@ -466,6 +530,44 @@ function App() {
             </section>
           </>}
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
+        </> : section === "network-monitor" ? <>
+          <div className="page-heading">
+            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor</h1><p>Автономная проверка доступности сети, Telegram и DC без изменения маршрутизации.</p></div>
+            <div className="monitor-actions">
+              <button className="button secondary" disabled={networkMonitorBusy} onClick={() => void refreshNetworkMonitor()}><RefreshCw size={14}/>Обновить</button>
+              {networkMonitor?.running
+                ? <button className="button primary" disabled={networkMonitorBusy} onClick={() => void stopNetworkMonitor()}><Power size={14}/>Остановить</button>
+                : <button className="button primary" disabled={networkMonitorBusy} onClick={() => void startNetworkMonitor()}>{networkMonitorBusy ? "Запуск…" : "Запустить мониторинг"}</button>}
+            </div>
+          </div>
+          <div className="catalog-summary">
+            <div><span>СОСТОЯНИЕ</span><strong>{networkMonitor?.running ? "RUNNING" : "STOPPED"}</strong></div>
+            <div><span>ИНТЕРВАЛ</span><strong>10 секунд</strong></div>
+            <div><span>ЦЕЛИ</span><strong>ALL</strong></div>
+            <div><span>ЦИКЛЫ</span><strong>{networkMonitor?.cycles ?? 0}</strong></div>
+          </div>
+          <section className="panel settings-panel">
+            <div className="panel-heading"><div><h3>Локальный экспорт</h3><p>Результаты сохраняются на этом компьютере в формате JSON Lines.</p></div><span className={networkMonitor?.running ? "state-pill on" : "state-pill"}>{networkMonitor?.running ? "LIVE" : "IDLE"}</span></div>
+            <div className="monitor-export-path">{networkMonitor?.output_path ?? "Путь появится после первого запуска"}</div>
+            <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
+          </section>
+          {networkMonitor?.last_error && <section className="panel monitor-error"><div className="diagnostic-row"><span className="diagnostic-dot"/><div><b>Ошибка мониторинга</b><small>{networkMonitor.last_error}</small></div></div></section>}
+          {networkMonitor?.latest ? <>
+            <div className="catalog-summary">
+              <div><span>HTTPS / TLS</span><strong>{networkMonitor.latest.network_successes} / {networkMonitor.latest.network_total}</strong></div>
+              <div><span>TELEGRAM DC TCP</span><strong>{networkMonitor.latest.dc_successes} / {networkMonitor.latest.dc_total}</strong></div>
+              <div><span>ПОСЛЕДНИЙ ЦИКЛ</span><strong>{new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU")}</strong></div>
+              <div><span>УСПЕШНЫЕ ПРОВЕРКИ</span><strong>{networkMonitor.latest.network_successes + networkMonitor.latest.dc_successes} / {networkMonitor.latest.network_total + networkMonitor.latest.dc_total}</strong></div>
+            </div>
+            <section className="panel">
+              <div className="panel-heading"><div><h3>Сеть и TLS</h3><p>TCP/443, TLS handshake и HTTP-ответ</p></div></div>
+              {networkMonitor.latest.network_checks.map(check => <div className="diagnostic-row" key={check.host}><span className={check.tls_http ? "diagnostic-dot success" : check.tcp_443 ? "diagnostic-dot warning" : "diagnostic-dot"}/><div><b>{check.host}</b><small>{check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+            </section>
+            <section className="panel">
+              <div className="panel-heading"><div><h3>Telegram DC и access points</h3><p>TCP-подключение к reference IPv4/IPv6 адресам на портах 80 и 443</p></div></div>
+              {networkMonitor.latest.dc_checks.map((check, index) => <div className="diagnostic-row" key={`${check.address}-${check.port}-${index}`}><span className={check.reachable ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>{check.dc_label} · {check.address}:{check.port}</b><small>{check.address_family} · {check.source} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+            </section>
+          </> : <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Мониторинг ещё не запускался</b><span>После запуска первый цикл начнётся сразу, затем проверки будут повторяться с интервалом 10 секунд.</span></div>}
         </> : section === "account" ? <>
           <div className="page-heading"><div><div className="eyebrow">RNMDTEAM / IDENTITY</div><h1>RNMD ID</h1><p>Единая учётная запись TGU для Android и Windows. Вход через Telegram.</p></div>
             <button type="button" className="icon-button" title="Обновить профиль" disabled={rnmdBusy || rnmdLoading} onClick={() => void reloadRnmd()}><RefreshCw size={17} className={rnmdLoading ? "spin" : ""}/></button></div>
