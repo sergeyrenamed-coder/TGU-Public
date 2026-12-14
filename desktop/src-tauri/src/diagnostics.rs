@@ -4,7 +4,6 @@ use tauri::AppHandle;
 use tokio::{net::TcpStream, time::timeout};
 
 const TCP_TIMEOUT: Duration = Duration::from_millis(1500);
-const HTTP_TIMEOUT: Duration = Duration::from_secs(6);
 const DC_PARALLELISM: usize = 8;
 
 #[derive(Debug, Clone, Serialize)]
@@ -13,6 +12,9 @@ pub struct NetworkCheck {
     pub dns_ms: Option<u64>,
     pub tcp_ms: Option<u64>,
     pub https_ms: Option<u64>,
+    pub tls_ms: Option<u64>,
+    pub http_ms: Option<u64>,
+    pub adapter_name: Option<String>,
     pub resolved_ips: Vec<String>,
     pub remote_address: Option<String>,
     pub local_address: Option<String>,
@@ -107,7 +109,7 @@ fn classify_io(error: &std::io::Error) -> &'static str {
 async fn check_network_host(host: &'static str) -> NetworkCheck {
     let started = Instant::now();
     let mut check = NetworkCheck {
-        host: host.into(), dns_ms: None, tcp_ms: None, https_ms: None,
+        host: host.into(), dns_ms: None, tcp_ms: None, https_ms: None, tls_ms: None, http_ms: None, adapter_name: None,
         resolved_ips: vec![], remote_address: None, local_address: None,
         failed_stage: None, tcp_443: false, tls_http: false, http_status: None,
         elapsed_ms: 0, detail: String::new(), outcome: String::new(),
@@ -147,26 +149,53 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
         Err(e) => fail!("tcp", "network_error", e.to_string()),
     };
     check.remote_address = Some(remote.ip().to_string());
-    drop(stream);
-    let client = match reqwest::Client::builder()
-        .connect_timeout(TCP_TIMEOUT).timeout(HTTP_TIMEOUT).no_proxy()
-        .resolve(host, remote)
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("TGU-Desktop-Diagnostics/0.4").build() {
-        Ok(client) => client,
-        Err(e) => fail!("https", "client_error", e.to_string()),
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let config = match ClientConfig::builder_with_provider(std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions() {
+        Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
+        Err(e) => fail!("tls", "client_error", e.to_string()),
     };
-    let https_start = Instant::now();
-    let response = client.get(format!("https://{host}/")).send().await;
-    check.https_ms = Some(https_start.elapsed().as_millis() as u64);
-    match response {
-        Ok(response) => {
-            check.tls_http = true;
-            check.http_status = Some(response.status().as_u16());
-            check.outcome = "http_response".into();
-            check.detail = format!("HTTP {}", response.status().as_u16());
+    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+    let name = match ServerName::try_from(host.to_owned()) {
+        Ok(name) => name,
+        Err(e) => fail!("tls", "client_error", e.to_string()),
+    };
+    let tls_start = Instant::now();
+    let result = timeout(Duration::from_secs(3), connector.connect(name, stream)).await;
+    check.tls_ms = Some(tls_start.elapsed().as_millis() as u64);
+    let mut tls = match result {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => fail!("tls", "tls_error", e.to_string()),
+        Err(_) => fail!("tls", "timeout", "TLS handshake timed out".into()),
+    };
+    let http_start = Instant::now();
+    let result = timeout(Duration::from_secs(3), async {
+        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: TGU-Desktop-Diagnostics/0.4\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+        let mut line = Vec::new();
+        while line.len() < 4096 {
+            let byte = tls.read_u8().await?;
+            line.push(byte);
+            if byte == b'\n' { break; }
         }
-        Err(e) => fail!("https", if e.is_timeout() { "timeout" } else { "tls_http_error" }, e.to_string()),
+        let line = String::from_utf8_lossy(&line);
+        let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).filter(|s| (100..=599).contains(s));
+        if !line.starts_with("HTTP/") || status.is_none() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid HTTP status line"));
+        }
+        Ok::<u16, std::io::Error>(status.unwrap())
+    }).await;
+    check.http_ms = Some(http_start.elapsed().as_millis() as u64);
+    check.https_ms = Some(tls_start.elapsed().as_millis() as u64);
+    match result {
+        Ok(Ok(status)) => {
+            check.tls_http = true;
+            check.http_status = Some(status);
+            check.outcome = "http_response".into();
+            check.detail = format!("HTTP {status}");
+        }
+        Ok(Err(e)) => fail!("http", "http_error", e.to_string()),
+        Err(_) => fail!("http", "timeout", "HTTP response timed out".into()),
     }
     check.elapsed_ms = started.elapsed().as_millis() as u64;
     check
