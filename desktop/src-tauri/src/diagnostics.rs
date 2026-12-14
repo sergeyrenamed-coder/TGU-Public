@@ -228,21 +228,11 @@ async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
 fn adapter_addresses() -> std::collections::HashMap<String, String> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let output = std::process::Command::new("powershell.exe")
-            .creation_flags(0x08000000)
-            .args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetIPAddress | Select-Object IPAddress,InterfaceAlias | ConvertTo-Json -Compress"])
-            .output();
-        if let Ok(output) = output {
-            if output.status.success() {
-                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
-                    let rows = match value { serde_json::Value::Array(rows) => rows, row => vec![row] };
-                    return rows.iter().filter_map(|row| {
-                        let ip = row["IPAddress"].as_str()?.parse::<std::net::IpAddr>().ok()?.to_string();
-                        Some((ip, row["InterfaceAlias"].as_str()?.to_owned()))
-                    }).collect();
-                }
-            }
+        if let Ok(interfaces) = if_addrs::get_if_addrs() {
+            return interfaces.into_iter().map(|interface| {
+                let ip = interface.ip().to_string();
+                (ip, interface.name)
+            }).collect();
         }
     }
     std::collections::HashMap::new()
