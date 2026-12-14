@@ -1,3 +1,4 @@
+use crate::tcp_observation::Observation;
 use serde::Serialize;
 use std::{collections::HashMap, sync::{Arc, Mutex}};
 use std::{net::SocketAddr, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
@@ -41,6 +42,8 @@ impl ProbeTrace {
         Self(Some(Arc::new(Mutex::new(ProxyDetails::default()))))
     }
 
+    pub(crate) fn enabled(&self) -> bool { self.0.is_some() }
+
     pub(crate) fn update(&self, change: impl FnOnce(&mut ProxyDetails)) {
         if let Some(data) = &self.0 {
             if let Ok(mut details) = data.lock() {
@@ -52,6 +55,8 @@ impl ProbeTrace {
     fn attach(&self, check: &mut NetworkCheck) {
         self.update(|details| {
             details.finish_tcp();
+            check.tcp_info = details.tcp_info.clone();
+            check.resolved_ips = details.resolved_ips.clone();
             check.dns_ms = details.dns_ms;
             check.tcp_ms = details.tcp_ms;
             check.remote_address = details.remote_address.clone();
@@ -69,6 +74,14 @@ impl ProbeTrace {
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub(crate) struct ProxyDetails {
+    #[serde(skip)]
+    pub tcp_info: Observation,
+    #[serde(skip)]
+    pub resolved_ips: Vec<String>,
+    pub upstream_error: Option<&'static str>,
+    pub upstream_os_error: Option<i32>,
+    pub upstream_eof: bool,
+    pub first_record_type: Option<&'static str>,
     pub stage: &'static str,
     pub attempts: Vec<String>,
     pub bytes_up: u64,
@@ -93,6 +106,11 @@ pub(crate) struct ProxyDetails {
 }
 
 impl ProxyDetails {
+    pub fn record_error(&mut self, error: &std::io::Error) {
+        self.upstream_error = Some(classify_io(error));
+        self.upstream_os_error = error.raw_os_error();
+    }
+
     pub fn finish_tcp(&mut self) {
         if let Some(started) = self.tcp_start.take() {
             self.tcp_ms = Some(started.elapsed().as_millis() as u64);
@@ -107,8 +125,12 @@ impl ProxyDetails {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 pub struct NetworkCheck {
+    pub(crate) tcp_info: Observation,
+    pub io_error: Option<&'static str>,
+    pub os_error: Option<i32>,
+    pub websocket: bool,
     pub connect_ms: Option<u64>,
     pub tls_version: Option<String>,
     pub cipher: Option<String>,
@@ -146,9 +168,12 @@ pub struct DcPortCheck {
     pub outcome: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Default, Debug, Clone, Serialize)]
 pub struct DiagnosticsSnapshot {
     pub generated_at_ms: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub gateway_checks: Vec<NetworkCheck>,
+    pub gateway_checked_at_ms: Option<u64>,
     pub network_checks: Vec<NetworkCheck>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rnmd_checks: Vec<NetworkCheck>,
@@ -211,6 +236,10 @@ fn classify_io(error: &std::io::Error) -> &'static str {
         _ => match error.kind() {
             std::io::ErrorKind::ConnectionRefused => "refused",
             std::io::ErrorKind::ConnectionReset => "reset",
+            std::io::ErrorKind::ConnectionAborted => "aborted",
+            std::io::ErrorKind::UnexpectedEof => "unexpected_eof",
+            std::io::ErrorKind::BrokenPipe => "broken_pipe",
+            std::io::ErrorKind::InvalidData => "invalid_data",
             std::io::ErrorKind::TimedOut => "timeout",
             _ => "network_error",
         }
@@ -235,22 +264,16 @@ pub(crate) async fn connect_tunnel(
     Ok(stream)
 }
 
-async fn check_network_host(host: &'static str, probes: Option<&ProbeRegistry>) -> NetworkCheck {
+async fn check_network_host(host: &'static str, probes: Option<&ProbeRegistry>, websocket: bool) -> NetworkCheck {
     let trace = if probes.is_some() { ProbeTrace::new() } else { ProbeTrace::default() };
-    let mut check = run_host_check(host, probes, &trace).await;
+    let mut check = run_host_check(host, probes, &trace, websocket).await;
     trace.attach(&mut check);
     check
 }
 
-async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trace: &ProbeTrace) -> NetworkCheck {
+async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trace: &ProbeTrace, websocket: bool) -> NetworkCheck {
     let started = Instant::now();
-    let mut check = NetworkCheck {
-        connect_ms: None, proxy: None, tls_version: None, cipher: None,
-        host: host.into(), dns_ms: None, tcp_ms: None, https_ms: None, tls_ms: None, http_ms: None, adapter_name: None,
-        resolved_ips: vec![], remote_address: None, local_address: None,
-        failed_stage: None, tcp_443: false, tls_http: false, http_status: None,
-        elapsed_ms: 0, detail: String::new(), outcome: String::new(),
-    };
+    let mut check = NetworkCheck { host: host.into(), websocket, ..Default::default() };
     macro_rules! fail {
         ($stage:expr, $outcome:expr, $detail:expr) => {{
             check.failed_stage = Some($stage.into());
@@ -260,7 +283,14 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
             return check;
         }};
     }
-    let stream = if let Some(registry) = probes {
+    macro_rules! io_fail {
+        ($stage:expr, $outcome:expr, $err:ident) => {{
+            check.io_error = Some(classify_io(&$err));
+            check.os_error = $err.raw_os_error();
+            fail!($stage, $outcome, $err.to_string())
+        }};
+    }
+    let mut stream = if let Some(registry) = probes {
         let tunnel = timeout(Duration::from_secs(3), connect_tunnel(host, crate::dpi_lab::PORT, registry, trace)).await;
         check.connect_ms = Some(started.elapsed().as_millis() as u64);
         match tunnel {
@@ -268,7 +298,7 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
                 check.tcp_443 = true;
                 stream
             }
-            Ok(Err(e)) => fail!("connect", "proxy_error", e.to_string()),
+            Ok(Err(e)) => io_fail!("connect", "proxy_error", e),
             Err(_) => fail!("connect", "timeout", "RNMD CONNECT timed out".into()),
         }
     } else {
@@ -276,7 +306,7 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
         check.dns_ms = Some(started.elapsed().as_millis() as u64);
         let addresses: Vec<SocketAddr> = match dns {
             Ok(Ok(iter)) => iter.collect(),
-            Ok(Err(e)) => fail!("dns", "dns_error", e.to_string()),
+            Ok(Err(e)) => io_fail!("dns", "dns_error", e),
             Err(_) => fail!("dns", "timeout", "DNS timed out".into()),
         };
         check.resolved_ips = addresses.iter().map(|a| a.ip().to_string()).collect();
@@ -288,7 +318,7 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
         check.tcp_ms = Some(tcp_start.elapsed().as_millis() as u64);
         let stream = match tcp {
             Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => fail!("tcp", classify_io(&e), e.to_string()),
+            Ok(Err(e)) => io_fail!("tcp", classify_io(&e), e),
             Err(_) => fail!("tcp", "timeout", "TCP/443 timed out".into()),
         };
         check.tcp_443 = true;
@@ -300,59 +330,109 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
         check.remote_address = Some(remote.ip().to_string());
         stream
     };
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
-    let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let config = match ClientConfig::builder_with_provider(std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions() {
-        Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
-        Err(e) => fail!("tls", "client_error", e.to_string()),
-    };
-    let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
-    let name = match ServerName::try_from(host.to_owned()) {
-        Ok(name) => name,
-        Err(e) => fail!("tls", "client_error", e.to_string()),
-    };
-    let tls_start = Instant::now();
-    let result = timeout(Duration::from_secs(3), connector.connect(name, stream)).await;
-    check.tls_ms = Some(tls_start.elapsed().as_millis() as u64);
-    let mut tls = match result {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => fail!("tls", "tls_error", e.to_string()),
-        Err(_) => fail!("tls", "timeout", "TLS handshake timed out".into()),
-    };
-    let connection = tls.get_ref().1;
-    check.tls_version = connection.protocol_version().map(|version| format!("{version:?}"));
-    check.cipher = connection.negotiated_cipher_suite().map(|suite| format!("{:?}", suite.suite()));
-    let http_start = Instant::now();
-    let result = timeout(Duration::from_secs(3), async {
-        tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: TGU-Desktop-Diagnostics/0.4\r\nConnection: close\r\n\r\n").as_bytes()).await?;
-        let mut line = Vec::new();
-        while line.len() < 4096 {
-            let byte = tls.read_u8().await?;
-            line.push(byte);
-            if byte == b'\n' { break; }
+    // On the proxied route the actual upstream is sampled inside the relay.
+    if probes.is_none() { check.tcp_info.start(&stream); }
+    let mut completed = async {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+        let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let config = match ClientConfig::builder_with_provider(std::sync::Arc::new(tokio_rustls::rustls::crypto::ring::default_provider())).with_safe_default_protocol_versions() {
+            Ok(builder) => builder.with_root_certificates(roots).with_no_client_auth(),
+            Err(e) => fail!("tls", "client_error", e.to_string()),
+        };
+        let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
+        let name = match ServerName::try_from(host.to_owned()) {
+            Ok(name) => name,
+            Err(e) => fail!("tls", "client_error", e.to_string()),
+        };
+        let tls_start = Instant::now();
+        let result = timeout(Duration::from_secs(6), connector.connect(name, &mut stream)).await;
+        check.tls_ms = Some(tls_start.elapsed().as_millis() as u64);
+        let mut tls = match result {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => io_fail!("tls", "tls_error", e),
+            Err(_) => fail!("tls", "timeout", "TLS handshake timed out".into()),
+        };
+        let connection = tls.get_ref().1;
+        check.tls_version = connection.protocol_version().map(|version| format!("{version:?}"));
+        check.cipher = connection.negotiated_cipher_suite().map(|suite| format!("{:?}", suite.suite()));
+        let http_start = Instant::now();
+        if websocket {
+            let response = timeout(Duration::from_secs(3), gateway_hello(&mut tls, &mut check)).await;
+            check.http_ms = Some(http_start.elapsed().as_millis() as u64);
+            check.https_ms = Some(tls_start.elapsed().as_millis() as u64);
+            match response {
+                Ok(Ok(())) => {
+                    check.outcome = "gateway_hello".into();
+                    check.detail = "Discord Gateway Hello (op 10)".into();
+                }
+                Ok(Err(reason)) => fail!("websocket", reason, reason.into()),
+                Err(_) => fail!("websocket", "timeout", "Gateway timed out".into()),
+            }
+            check.elapsed_ms = started.elapsed().as_millis() as u64;
+            return check;
         }
-        let line = String::from_utf8_lossy(&line);
-        let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).filter(|s| (100..=599).contains(s));
-        if !line.starts_with("HTTP/") || status.is_none() {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid HTTP status line"));
+        let result = timeout(Duration::from_secs(3), async {
+            tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: TGU-Desktop-Diagnostics/0.5\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+            let mut line = Vec::new();
+            while line.len() < 4096 {
+                let byte = tls.read_u8().await?;
+                line.push(byte);
+                if byte == b'\n' { break; }
+            }
+            let line = String::from_utf8_lossy(&line);
+            let status = line.split_whitespace().nth(1).and_then(|s| s.parse::<u16>().ok()).filter(|s| (100..=599).contains(s));
+            if !line.starts_with("HTTP/") || status.is_none() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "Invalid HTTP status line"));
+            }
+            Ok::<u16, std::io::Error>(status.unwrap())
+        }).await;
+        check.http_ms = Some(http_start.elapsed().as_millis() as u64);
+        check.https_ms = Some(tls_start.elapsed().as_millis() as u64);
+        match result {
+            Ok(Ok(status)) => {
+                check.tls_http = true;
+                check.http_status = Some(status);
+                check.outcome = "http_response".into();
+                check.detail = format!("HTTP {status}");
+            }
+            Ok(Err(e)) => io_fail!("http", "http_error", e),
+            Err(_) => fail!("http", "timeout", "HTTP response timed out".into()),
         }
-        Ok::<u16, std::io::Error>(status.unwrap())
-    }).await;
-    check.http_ms = Some(http_start.elapsed().as_millis() as u64);
-    check.https_ms = Some(tls_start.elapsed().as_millis() as u64);
-    match result {
-        Ok(Ok(status)) => {
-            check.tls_http = true;
-            check.http_status = Some(status);
-            check.outcome = "http_response".into();
-            check.detail = format!("HTTP {status}");
+        check.elapsed_ms = started.elapsed().as_millis() as u64;
+        check
+    }.await;
+    if probes.is_none() { completed.tcp_info.sample(&stream); }
+    completed
+}
+
+// A separate, infrequent probe. Never send Identify, tokens, or user messages.
+async fn gateway_hello<S>(stream: S, check: &mut NetworkCheck) -> Result<(), &'static str>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin {
+    use futures_util::StreamExt;
+    use tokio_tungstenite::{client_async_with_config, tungstenite::{Error, protocol::WebSocketConfig}};
+    let config = WebSocketConfig::default().max_message_size(Some(16384)).max_frame_size(Some(16384));
+    let (mut socket, response) = client_async_with_config(
+        "wss://gateway.discord.gg/?v=10&encoding=json", stream, Some(config),
+    ).await.map_err(|error| {
+        if let Error::Http(response) = error {
+            check.http_status = Some(response.status().as_u16());
         }
-        Ok(Err(e)) => fail!("http", "http_error", e.to_string()),
-        Err(_) => fail!("http", "timeout", "HTTP response timed out".into()),
-    }
-    check.elapsed_ms = started.elapsed().as_millis() as u64;
-    check
+        "upgrade_failed"
+    })?;
+    check.http_status = Some(response.status().as_u16());
+    check.tls_http = true;
+    let message = socket.next().await.ok_or("closed")?.map_err(|_| "ws_read_error")?;
+    let hello = message.is_text() && is_hello(&message.into_data());
+    let _ = tokio::time::timeout(Duration::from_millis(100), socket.close(None)).await;
+    if hello { Ok(()) } else { Err("unexpected_message") }
+}
+
+fn is_hello(bytes: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(bytes).is_ok_and(|value| {
+        value["op"].as_u64() == Some(10)
+            && value["d"]["heartbeat_interval"].as_u64().is_some_and(|n| n > 0)
+    })
 }
 
 async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
@@ -398,11 +478,15 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
 }
 
 pub(crate) async fn run_checks(rnmd: Option<&crate::direct_obfuscation::Transport>) -> Result<DiagnosticsSnapshot, String> {
+    run_cycle(rnmd, false).await
+}
+
+pub(crate) async fn run_cycle(rnmd: Option<&crate::direct_obfuscation::Transport>, gateway: bool) -> Result<DiagnosticsSnapshot, String> {
     let adapters = tokio::task::spawn_blocking(adapter_addresses).await.unwrap_or_default();
     let network_future = async {
     let mut network_tasks = futures_util::stream::FuturesUnordered::new();
     for host in NETWORK_HOSTS {
-        network_tasks.push(check_network_host(host, None));
+        network_tasks.push(check_network_host(host, None, false));
     }
     let mut network_checks = Vec::new();
     while let Some(result) = futures_util::StreamExt::next(&mut network_tasks).await {
@@ -415,7 +499,7 @@ pub(crate) async fn run_checks(rnmd: Option<&crate::direct_obfuscation::Transpor
     let rnmd_future = async {
         let Some(transport) = rnmd else { return Vec::new(); };
         let targets = NETWORK_HOSTS.iter().copied().filter(|h| crate::dpi_lab::allowed(h));
-        futures_util::future::join_all(targets.map(|host| check_network_host(host, Some(transport.probes.as_ref())))).await
+        futures_util::future::join_all(targets.map(|host| check_network_host(host, Some(transport.probes.as_ref()), false))).await
     };
     let dc_future = async {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(DC_PARALLELISM));
@@ -446,15 +530,28 @@ pub(crate) async fn run_checks(rnmd: Option<&crate::direct_obfuscation::Transpor
 
     Ok::<_, String>(dc_checks)
     };
-    let (mut network_checks, dc_checks, mut rnmd_checks) = tokio::join!(network_future, dc_future, rnmd_future);
+    let gateway_future = async {
+        let Some(transport) = rnmd.filter(|_| gateway) else { return Vec::new() };
+        let host = "gateway.discord.gg";
+        let (direct, proxy) = tokio::join!(
+            check_network_host(host, None, true),
+            check_network_host(host, Some(transport.probes.as_ref()), true)
+        );
+        vec![direct, proxy]
+    };
+    let (mut network_checks, dc_checks, mut rnmd_checks, mut gateway_checks) =
+        tokio::join!(network_future, dc_future, rnmd_future, gateway_future);
     let dc_checks = dc_checks?;
-    for check in network_checks.iter_mut().chain(rnmd_checks.iter_mut()) {
+    for check in network_checks.iter_mut().chain(rnmd_checks.iter_mut()).chain(gateway_checks.iter_mut()) {
         check.adapter_name = check.local_address.as_ref().and_then(|ip| adapters.get(ip)).cloned();
     }
     let network_successes = network_checks.iter().filter(|check| check.tls_http).count();
     let dc_successes = dc_checks.iter().filter(|check| check.reachable).count();
+    let generated_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     Ok(DiagnosticsSnapshot {
-        generated_at_ms: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64,
+        generated_at_ms,
+        gateway_checked_at_ms: (!gateway_checks.is_empty()).then_some(generated_at_ms),
+        gateway_checks,
         network_total: network_checks.len(),
         network_successes,
         dc_total: dc_checks.len(),
@@ -509,6 +606,39 @@ mod tests {
         assert!(registry.0.lock().unwrap().is_empty());
         first.update(|p| assert_eq!(p.bytes_up, 20));
         second.update(|p| assert_eq!(p.bytes_up, 0));
+    }
+
+    #[tokio::test]
+    async fn gateway_requires_hello_after_upgrade() {
+        use futures_util::SinkExt;
+        use tokio_tungstenite::tungstenite::Message;
+        for (frame, expected) in [(r#"{"op":10,"d":{"heartbeat_interval":45000}}"#, true), ("{}", false)] {
+            let (client, server) = tokio::io::duplex(8192);
+            let mut check = NetworkCheck::default();
+            let peer = async {
+                let mut ws = tokio_tungstenite::accept_async(server).await.unwrap();
+                ws.send(Message::Text(frame.into())).await.unwrap();
+            };
+            let (result, _) = tokio::join!(gateway_hello(client, &mut check), peer);
+            assert_eq!(check.http_status, Some(101));
+            assert_eq!(result.is_ok(), expected);
+        }
+    }
+
+    #[test]
+    fn accepts_only_valid_gateway_hello() {
+        assert!(is_hello(br#"{"op":10,"d":{"heartbeat_interval":41250}}"#));
+        assert!(!is_hello(br#"{"op":10}"#));
+        assert!(!is_hello(br#"{"op":0,"d":{"heartbeat_interval":10}}"#));
+        assert!(!is_hello(b"bogus"));
+    }
+
+    #[test]
+    fn distinguishes_reset_eof_and_timeout() {
+        use std::io::ErrorKind::*;
+        assert_eq!(classify_io(&ConnectionReset.into()), "reset");
+        assert_eq!(classify_io(&UnexpectedEof.into()), "unexpected_eof");
+        assert_eq!(classify_io(&TimedOut.into()), "timeout");
     }
 
     #[test]

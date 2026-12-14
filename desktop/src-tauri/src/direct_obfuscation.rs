@@ -46,6 +46,8 @@ pub(crate) fn paced_chunks(record: &[u8]) -> std::slice::Chunks<'_, u8> {
 #[derive(Default, Serialize)]
 pub(crate) struct Transport {
     pub profile: Profile,
+    pub googlevideo_app_bytes_down: u64,
+    pub discord_app_bytes_down: u64,
     pub paced: u64,
     pub session: u64,
     pub control: bool,

@@ -160,6 +160,7 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
 
 #[derive(Default)]
 struct GroupCounters {
+    app_bytes_down: AtomicU64,
     connected:AtomicU64, responses:AtomicU64, no_response:AtomicU64,
     rnmd: AtomicU64,
     direct:AtomicU64, micro:AtomicU64, combined:AtomicU64, double_split:AtomicU64, packet_only:AtomicU64, combined_packet:AtomicU64, unchanged:AtomicU64,
@@ -249,6 +250,8 @@ impl LabState {
             session: runtime.session,
             profile,
             control: profile == Profile::Control,
+            googlevideo_app_bytes_down: runtime.stats.groups[2].app_bytes_down.load(Ordering::Relaxed),
+            discord_app_bytes_down: runtime.stats.groups[3].app_bytes_down.load(Ordering::Relaxed),
             paced: runtime.stats.paced.load(Ordering::Relaxed),
             probes: runtime.stats.probes.clone(),
             active: status.active,
@@ -357,7 +360,10 @@ fn stage(label: &str, e: io::Error) -> io::Error {
 }
 
 async fn write_up(dst: &mut TcpStream, bytes: &[u8], stats: &Counters, trace: &ProbeTrace) -> io::Result<()> {
-    dst.write_all(bytes).await.map_err(|e|stage("upstream write",e))?;
+    dst.write_all(bytes).await.map_err(|e| {
+        trace.update(|p| p.record_error(&e));
+        stage("upstream write",e)
+    })?;
     trace.update(|p| p.bytes_up += bytes.len() as u64);
     stats.bytes_up.fetch_add(bytes.len() as u64,Ordering::Relaxed);
     Ok(())
@@ -438,18 +444,35 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
 }
 // Count bytes as they actually flow; copy_bidirectional only reports totals on success.
 async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool,g:&GroupCounters,mut guard:Option<double_split::Guard>,trial:Option<&TrialCounters>,trace:&ProbeTrace) -> io::Result<()>
-where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
+where R:tokio::io::AsyncRead+Unpin+AsRef<TcpStream>,W:tokio::io::AsyncWrite+Unpin {
     let mut buf=[0u8;16384];
     loop {
         let n=if guard.is_some() || (down && trial.is_some() && !seen.load(Ordering::Relaxed)){
             timeout(Duration::from_secs(12),src.read(&mut buf)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"Hybrid/packet first response timeout"))?
-        }else{src.read(&mut buf).await}.map_err(|e|stage(if down {"upstream read"} else {"client read"},e))?;
+        } else if down && trace.enabled() {
+            // read() is cancellation-safe. Only observe registered monitor sockets.
+            let result = timeout(Duration::from_millis(250), src.read(&mut buf)).await;
+            trace.update(|p| p.tcp_info.sample(src.as_ref()));
+            match result {
+                Err(_) => continue,
+                Ok(result) => result,
+            }
+        } else { src.read(&mut buf).await }.map_err(|e| {
+            if down { trace.update(|p| p.record_error(&e)); }
+            stage(if down {"upstream read"} else {"client read"},e)
+        })?;
         if n==0 {
+            if down { trace.update(|p| p.upstream_eof = true); }
             dst.shutdown().await.map_err(|e|stage(if down {"client shutdown"} else {"upstream shutdown"},e))?;
             return Ok(());
         }
         if down {
-            trace.update(|p| p.received(n));
+            trace.update(|p| {
+                if p.bytes_down == 0 { p.first_record_type = Some(match buf[0] {
+                    21 => "alert", 22 => "handshake", 23 => "application_data", _ => "other",
+                }); }
+                p.received(n);
+            });
         }
         if down && !seen.swap(true,Ordering::Relaxed) {
             drop(guard.take());
@@ -462,7 +485,13 @@ where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
             }
             stats.event(format!("{label}: first server response {kind}, {n} B"));
         }
-        dst.write_all(&buf[..n]).await.map_err(|e|stage(if down {"client write"} else {"upstream write"},e))?;
+        dst.write_all(&buf[..n]).await.map_err(|e| {
+            if !down { trace.update(|p| p.record_error(&e)); }
+            stage(if down {"client write"} else {"upstream write"},e)
+        })?;
+        if down && !trace.enabled() {
+            g.app_bytes_down.fetch_add(n as u64, Ordering::Relaxed);
+        }
         if !down {
             trace.update(|p| p.bytes_up += n as u64);
         }
@@ -505,14 +534,19 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     let upstream = timeout(Duration::from_secs(12), async {
         let addresses = tokio::net::lookup_host((host.as_str(),443)).await;
         trace.update(|p| p.dns_ms = Some(started.elapsed().as_millis() as u64));
-        let addresses = addresses?;
+        let addresses: Vec<_> = addresses?.collect();
+        trace.update(|p| {
+            p.resolved_ips = addresses.iter().map(|a| a.ip().to_string()).collect();
+            p.resolved_ips.sort();
+            p.resolved_ips.dedup();
+        });
         let tcp_start = Instant::now();
         trace.update(|p| {
             p.stage = "tcp";
             p.tcp_start = Some(tcp_start);
         });
         let mut last = std::io::Error::new(std::io::ErrorKind::NotConnected,"No public upstream");
-        for addr in addresses.filter(|a|public_ip(a.ip())).take(8) {
+        for addr in addresses.into_iter().filter(|a|public_ip(a.ip())).take(8) {
             trace.update(|p| p.attempts.push(addr.ip().to_string()));
             match timeout(Duration::from_secs(3),TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => return Ok(stream),
@@ -520,6 +554,7 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
                 Err(_) => last=std::io::ErrorKind::TimedOut.into(),
             }
         }
+        trace.update(|p| p.record_error(&last));
         Err(last)
     }).await;
     trace.update(|p| p.finish_tcp());
@@ -534,6 +569,7 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
         }
     };
     trace.update(|p| {
+        p.tcp_info.start(&upstream);
         p.stage = "connected";
         p.remote_address = upstream.peer_addr().ok().map(|a| a.ip().to_string());
         p.local_address = upstream.local_addr().ok().map(|a| a.ip().to_string());
@@ -857,7 +893,8 @@ mod tests {
         let seen = std::sync::atomic::AtomicBool::new(false);
         first_record(&mut incoming, &mut outgoing, host, mode,
             &stats, "control", group, &trace).await.unwrap();
-        relay(incoming, outgoing, false, &stats, "control", &seen, group, None, None, &trace).await.unwrap();
+        let (reader, _writer) = incoming.split();
+        relay(reader, outgoing, false, &stats, "control", &seen, group, None, None, &trace).await.unwrap();
         let mut received = Vec::new();
         server.read_to_end(&mut received).await.unwrap();
         assert_eq!(input, received);

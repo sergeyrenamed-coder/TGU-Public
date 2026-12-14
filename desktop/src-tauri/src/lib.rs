@@ -8,6 +8,7 @@ mod warm_standby;
 mod profiles;
 mod settings;
 mod diagnostics;
+mod tcp_observation;
 mod network_monitor;
 mod direct_obfuscation;
 mod dpi;

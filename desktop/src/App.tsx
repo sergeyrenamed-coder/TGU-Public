@@ -48,6 +48,8 @@ const profileLabels: Record<DirectProfile, string> = {
   rnmd: "Обработка TLS 0.2"
 };
 type DirectStatus = {
+  googlevideo_app_bytes_down: number;
+  discord_app_bytes_down: number;
   profile: DirectProfile;
   paced: number;
   active: boolean;
@@ -62,6 +64,17 @@ type DirectStatus = {
   pac_message: string;
 };
 type NetworkCheck = {
+  tcp_info: {
+    latest: null | {
+      rtt_us: number; mss: number; in_flight: number; retrans_bytes: number;
+      bytes_out: number; bytes_in: number; timeout_episodes: number; dup_acks: number;
+      age_ms: number;
+    };
+    error: string | null;
+  };
+  io_error: string | null;
+  os_error: number | null;
+  websocket: boolean;
   dns_ms: number | null;
   tcp_ms: number | null;
   connect_ms: number | null;
@@ -74,6 +87,10 @@ type NetworkCheck = {
   proxy?: {
     stage: string;
     attempts: string[];
+    upstream_error: string | null;
+    upstream_os_error: number | null;
+    upstream_eof: boolean;
+    first_record_type: string | null;
     bytes_up: number;
     bytes_down: number;
     modified: boolean;
@@ -94,6 +111,8 @@ type DiagnosticsSnapshot = {
   generated_at_ms: number;
   network_checks: NetworkCheck[];
   rnmd_checks?: NetworkCheck[];
+  gateway_checks?: NetworkCheck[];
+  gateway_checked_at_ms?: number | null;
   rnmd_session?: number;
   rnmd_mode?: DirectProfile | null;
   dc_checks: DcPortCheck[];
@@ -149,6 +168,9 @@ const initialStatus: EngineStatus = {
 
 function compareResult(check?: NetworkCheck) {
   if (!check) return "—";
+  if (check.websocket && check.outcome === "gateway_hello") return "Hello · " + check.elapsed_ms + " мс";
+  if (check.websocket && check.failed_stage === "websocket") return "WS · " + check.outcome;
+  if (check.proxy?.upstream_error === "reset" || (!check.proxy && check.io_error === "reset")) return "TCP Reset";
   if (check.http_status) return "HTTP " + check.http_status + " · " + check.elapsed_ms + " мс";
   return [check.failed_stage?.toUpperCase(), check.outcome].filter(Boolean).join(" · ");
 }
@@ -159,13 +181,26 @@ function probeTime(ms: number | null) {
 
 function ConnectionDetails({ label, check }: {label: string; check: NetworkCheck}) {
   const proxy = check.proxy;
+  const tcp = check.tcp_info.latest;
+  const upstreamError = proxy ? proxy.upstream_error : check.io_error;
+  const errorCode = proxy ? proxy.upstream_os_error : check.os_error;
   return <div className="probe-details">
     <b>{label}</b>
     <div>{check.remote_address ?? "IP не определён"} · {check.adapter_name ?? "адаптер неизвестен"}</div>
     <div>DNS {probeTime(check.dns_ms)} · TCP {probeTime(check.tcp_ms)}</div>
     {proxy && <div>CONNECT целиком {probeTime(check.connect_ms)} · попыток TCP {proxy.attempts.length}</div>}
     <div>TLS {probeTime(check.tls_ms)} · HTTP {probeTime(check.http_ms)}</div>
-    {check.tls_version && <div>{check.tls_version} · {check.cipher}</div>}
+    {check.tls_version && <div>{check.tls_version} · {check.cipher}{(check.tls_ms ?? 0) > 3000 && " · позже 3 с"}</div>}
+    {tcp && <>
+      <div>RTT {(tcp.rtt_us / 1000).toFixed(1)} мс · MSS {tcp.mss} Б</div>
+      <div>TCP ↑ {tcp.bytes_out} Б · ↓ {tcp.bytes_in} Б · в пути {tcp.in_flight} Б</div>
+      <div>Повторно {tcp.retrans_bytes} Б · таймаутов TCP {tcp.timeout_episodes} · дублей ACK {tcp.dup_acks}</div>
+      <div>Возраст соединения при замере · {tcp.age_ms} мс</div>
+    </>}
+    {check.tcp_info.error && <div>{tcp ? "Последний замер не удался" : "Нет данных TCP"} · {check.tcp_info.error}</div>}
+    {upstreamError && <div>Ошибка соединения · {upstreamError} {errorCode ?? ""}</div>}
+    {proxy?.upstream_eof && <div>Сервер завершил передачу (EOF)</div>}
+    {proxy?.first_record_type && <div>Первый ответ TLS · {proxy.first_record_type}</div>}
     {proxy && proxy.stage && <>
       <div>К серверу {proxy.bytes_up} Б · от сервера {proxy.bytes_down} Б</div>
       <div>Первый ответ после CONNECT · {probeTime(proxy.first_reply_ms)}</div>
@@ -186,10 +221,26 @@ function RouteComparison({ snapshot }: { snapshot: DiagnosticsSnapshot }) {
   }));
   const directReplies = pairs.filter(pair => pair.plain?.tls_http).length;
   const proxyReplies = checks.filter(check => check.tls_http).length;
+  const onlyDirect = pairs.filter(({plain, check}) => plain?.tls_http && !check.tls_http).length;
+  const onlyProxy = pairs.filter(({plain, check}) => plain && !plain.tls_http && check.tls_http).length;
+  const different = pairs.filter(({plain, check}) => plain?.remote_address && check.remote_address && plain.remote_address !== check.remote_address).length;
   return <section className="panel settings-panel">
     <div className="panel-heading">
       <div><h3>YouTube и Discord</h3><p>Ответы HTTPS · {new Date(snapshot.generated_at_ms).toLocaleTimeString("ru-RU")} · Нажми на домен для подробностей</p></div>
     </div>
+    <p>Ответ только напрямую · {onlyDirect} / только через прокси · {onlyProxy} / разные IP · {different}</p>
+    <p>Любой HTTP-код подтверждает получение ответа. Для проверки воспроизведения запусти видео в браузере.</p>
+    {snapshot.gateway_checks?.length === 2 && <details className="probe-row">
+      <summary className="probe-grid">
+        <span>Discord WebSocket · {new Date(snapshot.gateway_checked_at_ms ?? snapshot.generated_at_ms).toLocaleTimeString("ru-RU")}</span>
+        <span>{compareResult(snapshot.gateway_checks[0])}</span>
+        <strong>{compareResult(snapshot.gateway_checks[1])}</strong>
+      </summary>
+      <div className="probe-pair">
+        <ConnectionDetails label="Напрямую" check={snapshot.gateway_checks[0]}/>
+        <ConnectionDetails label={route} check={snapshot.gateway_checks[1]}/>
+      </div>
+    </details>}
     <div className="probe-grid probe-head">
       <span>Домен</span><span>Напрямую · {directReplies}/{checks.length}</span>
       <span>{route} · {proxyReplies}/{checks.length}</span>
@@ -679,7 +730,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.4</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.5</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
@@ -704,7 +755,7 @@ function App() {
             </label>
             {(direct?.active ? direct.profile : profile) === "paced" &&
               <p>Прокси передаёт начало TLS-соединения за несколько записей в сокет, сохраняя исходные байты. Дальше данные идут без добавленных пауз.</p>}
-            <p>Монитор сравнит прямое подключение и выбранный режим для девяти доменов каждые 10 секунд.</p>
+            <p>Монитор сравнит два маршрута для девяти доменов каждые 10 секунд. На TLS отводится 6 секунд. Discord WebSocket проверяется при запуске и затем примерно раз в минуту без авторизации.</p>
             <label><input type="checkbox" checked={direct?.active ? direct.system_pac : routeWindows}
               disabled={directBusy || direct?.active} onChange={event => setRouteWindows(event.target.checked)}/> Подключить приложения через системный PAC Windows</label>
             <p>При включении TGU временно задаст сценарий прокси для выбранных доменов. После остановки восстановит настройки. Отключи галочку для проверки только в мониторе.</p>
@@ -726,7 +777,7 @@ function App() {
           </section>
         </> : section === "network-monitor" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
+            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor 0.7</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
             <div className="monitor-actions">
               <button className="button secondary" disabled={networkMonitorBusy} onClick={() => void refreshNetworkMonitor()}><RefreshCw size={14}/>Обновить</button>
               {networkMonitor?.running
@@ -741,7 +792,7 @@ function App() {
             <div><span>ЦИКЛЫ</span><strong>{networkMonitor?.cycles ?? 0}</strong></div>
           </div>
           <section className="panel settings-panel">
-            <div className="panel-heading"><div><h3>Локальный экспорт</h3><p>Результаты сохраняются на этом компьютере в формате JSON Lines.</p></div><span className={networkMonitor?.running ? "state-pill on" : "state-pill"}>{networkMonitor?.running ? "LIVE" : "IDLE"}</span></div>
+            <div className="panel-heading"><div><h3>Локальный экспорт</h3><p>Журнал JSONL содержит IP-адреса и имена адаптеров. Для передачи сводки используй network-monitor-summary.json в той же папке.</p></div><span className={networkMonitor?.running ? "state-pill on" : "state-pill"}>{networkMonitor?.running ? "LIVE" : "IDLE"}</span></div>
             <p>Режим на момент проверки: {networkMonitor?.mode || "—"}</p>
             <div className="monitor-export-path">{networkMonitor?.output_path ?? "Путь появится после первого запуска"}</div>
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
@@ -754,6 +805,8 @@ function App() {
               <button className="button secondary" disabled={directBusy} onClick={() => void directCommand("stop")}>Остановить RNMD</button>
             </div>
             {directError && <p role="alert">{directError}</p>}
+            <p>Данные приложений через RNMD за сеанс · Google Video {(direct.googlevideo_app_bytes_down / 1048576).toFixed(2)} МБ · Discord {(direct.discord_app_bytes_down / 1024).toFixed(1)} КБ</p>
+            <p>Проверки монитора исключены. Счётчики учитывают только трафик через этот прокси.</p>
             {networkMonitor?.running && networkMonitor.latest?.rnmd_session !== direct.session && <p>Идёт первый парный замер…</p>}
           </section>}
           {networkMonitor?.latest && (!direct?.active || networkMonitor.latest.rnmd_session === direct.session) &&
@@ -772,7 +825,10 @@ function App() {
             </div>
             <section className="panel">
               <div className="panel-heading"><div><h3>Сеть и TLS</h3><p>TCP/443, TLS handshake и HTTP-ответ</p></div></div>
-              {networkMonitor.latest.network_checks.map(check => <div className="diagnostic-row" key={check.host}><span className={check.tls_http ? "diagnostic-dot success" : check.tcp_443 ? "diagnostic-dot warning" : "diagnostic-dot"}/><div><b>{check.host}</b><small>{check.outcome} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+              {networkMonitor.latest.network_checks.map(check => <details className="probe-row" key={check.host}>
+                <summary className="probe-grid"><span>{check.host}</span><span>{compareResult(check)}</span><span>{check.elapsed_ms} мс</span></summary>
+                <ConnectionDetails label="Напрямую" check={check}/>
+              </details>)}
             </section>
             <section className="panel">
               <div className="panel-heading"><div><h3>Telegram DC и access points</h3><p>TCP-подключение к reference IPv4/IPv6 адресам на портах 80 и 443</p></div></div>
