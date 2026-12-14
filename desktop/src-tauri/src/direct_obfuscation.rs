@@ -1,6 +1,6 @@
 //! Windows RNMD Direct. Uses the shared loopback listener and PAC recovery guard.
 use crate::{diagnostics, dpi_lab, dpi_reference};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
@@ -16,8 +16,37 @@ pub(crate) fn handshake_records(payload: &[u8], name_start: usize, name_len: usi
     records
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Profile {
+    Control,
+    Rnmd,
+    #[default]
+    Paced,
+}
+
+impl Profile {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Control => "control",
+            Self::Rnmd => "rnmd",
+            Self::Paced => "paced",
+        }
+    }
+}
+
+// These are socket writes. TCP may merge them or segment them differently.
+// Bound the number of sleeps even for a large browser handshake.
+pub(crate) const WRITE_GAP: std::time::Duration = std::time::Duration::from_millis(10);
+pub(crate) fn paced_chunks(record: &[u8]) -> std::slice::Chunks<'_, u8> {
+    let chunk_size = record.len().div_ceil(16).max(32);
+    record.chunks(chunk_size)
+}
+
 #[derive(Default, Serialize)]
 pub(crate) struct Transport {
+    pub profile: Profile,
+    pub paced: u64,
     pub session: u64,
     pub control: bool,
     #[serde(skip)]
@@ -33,7 +62,7 @@ pub(crate) struct Transport {
 
 impl Transport {
     pub(crate) fn mode(&self) -> &'static str {
-        if self.control { "control" } else { "rnmd" }
+        self.profile.id()
     }
 }
 
@@ -84,11 +113,16 @@ pub async fn direct_engine_baseline(app: AppHandle) -> Result<DirectStatus, Stri
 
 #[tauri::command]
 pub async fn direct_engine_start(
-    app: AppHandle, system_pac: Option<bool>, control: Option<bool>,
+    app: AppHandle, system_pac: Option<bool>, control: Option<bool>, profile: Option<Profile>,
 ) -> Result<DirectStatus, String> {
     let _mode = dpi_reference::MODE_LOCK.lock().await;
     require_idle(&app).await?;
-    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false), control.unwrap_or(false)).await?;
+    // Older clients supplied only the control flag.
+    let selected = profile.unwrap_or(match control {
+        Some(true) => Profile::Control,
+        _ => Profile::Rnmd,
+    });
+    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false), selected).await?;
     Ok(direct_engine_status(app).await)
 }
 

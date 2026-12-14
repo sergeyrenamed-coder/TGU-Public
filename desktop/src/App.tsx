@@ -41,8 +41,15 @@ type EngineStatus = {
   standby_count: number;
   standby_scanning: boolean;
 };
+type DirectProfile = "control" | "rnmd" | "paced";
+const profileLabels: Record<DirectProfile, string> = {
+  paced: "Отправка частями",
+  control: "Контрольный прокси",
+  rnmd: "Обработка TLS 0.2"
+};
 type DirectStatus = {
-  control: boolean;
+  profile: DirectProfile;
+  paced: number;
   active: boolean;
   session: number;
   phase: string;
@@ -70,6 +77,8 @@ type NetworkCheck = {
     bytes_up: number;
     bytes_down: number;
     modified: boolean;
+    paced_writes: number;
+    paced_ms: number | null;
     first_reply_ms: number | null;
     error: string | null;
   };
@@ -86,7 +95,7 @@ type DiagnosticsSnapshot = {
   network_checks: NetworkCheck[];
   rnmd_checks?: NetworkCheck[];
   rnmd_session?: number;
-  rnmd_mode?: "control" | "rnmd" | null;
+  rnmd_mode?: DirectProfile | null;
   dc_checks: DcPortCheck[];
   network_successes: number;
   network_total: number;
@@ -160,6 +169,7 @@ function ConnectionDetails({ label, check }: {label: string; check: NetworkCheck
     {proxy && proxy.stage && <>
       <div>К серверу {proxy.bytes_up} Б · от сервера {proxy.bytes_down} Б</div>
       <div>Первый ответ после CONNECT · {probeTime(proxy.first_reply_ms)}</div>
+      {proxy.paced_writes > 0 && <div>Записей в сокет · {proxy.paced_writes} · {probeTime(proxy.paced_ms)}</div>}
       <div>Изменений ClientHello · {proxy.modified ? 1 : 0}</div>
     </>}
     <div>{check.detail}</div>
@@ -169,7 +179,7 @@ function ConnectionDetails({ label, check }: {label: string; check: NetworkCheck
 
 function RouteComparison({ snapshot }: { snapshot: DiagnosticsSnapshot }) {
   if (!snapshot.rnmd_checks?.length) return null;
-  const route = snapshot.rnmd_mode === "control" ? "Прокси без изменения TLS" : "RNMD";
+  const route = profileLabels[snapshot.rnmd_mode ?? "rnmd"];
   const checks = snapshot.rnmd_checks;
   const pairs = checks.map(check => ({
     check, plain: snapshot.network_checks.find(item => item.host === check.host)
@@ -202,7 +212,7 @@ function RouteComparison({ snapshot }: { snapshot: DiagnosticsSnapshot }) {
 function App() {
   const [direct, setDirect] = useState<DirectStatus | null>(null);
   const [routeWindows, setRouteWindows] = useState(false);
-  const [control, setControl] = useState(true);
+  const [profile, setProfile] = useState<DirectProfile>("paced");
   const [directBusy, setDirectBusy] = useState(false);
   const [directError, setDirectError] = useState("");
   async function directCommand(command: "start" | "stop" | "baseline") {
@@ -210,7 +220,7 @@ function App() {
     setDirectError("");
     try {
       const status = await invoke<DirectStatus>("direct_engine_" + command,
-        command === "start" ? { systemPac: routeWindows, control } : undefined);
+        command === "start" ? { systemPac: routeWindows, profile } : undefined);
       setDirect(status);
       if (command === "start" && status.active) {
         setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start"));
@@ -618,7 +628,7 @@ function App() {
           </section>
           <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || refBusy || reference?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
-            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}>{lab?.mode === 300 && <option value={300}>RNMD Direct</option>}{lab?.mode === 301 && <option value={301}>RNMD · контроль</option>}<option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option><option value={200}>RNMD DoubleSplit · TLS 128 / TCP 64 B</option><option value={201}>RNMD TCP Only · неизменённый TLS</option><option value={202}>RNMD Hybrid Engine · авто-сравнение</option></select></label>
+            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}>{lab?.mode === 300 && <option value={300}>RNMD Direct</option>}{lab?.mode === 301 && <option value={301}>RNMD · контроль</option>}{lab?.mode === 302 && <option value={302}>RNMD · отправка частями</option>}<option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option><option value={200}>RNMD DoubleSplit · TLS 128 / TCP 64 B</option><option value={201}>RNMD TCP Only · неизменённый TLS</option><option value={202}>RNMD Hybrid Engine · авто-сравнение</option></select></label>
             {[200,201,202].includes(lab?.active ? lab.mode : strategy) && <p>Эксперимент WinDivert: запусти TGU от имени администратора. Перехват только начальных данных собственных соединений прокси. Zapret не нужен.</p>}
             <label className="form-field"><span>Область TLS / Hybrid</span><select disabled={lab?.active || labBusy || strategy===0 || strategy===104} value={lab?.active ? lab.scope : microScope} onChange={e=>setMicroScope(e.target.value)}><option value="youtube">Весь YouTube (включая GoogleVideo)</option><option value="media">Только GoogleVideo</option><option value="discord">Только Discord</option><option value="all">YouTube + Discord</option><option value="legacy">Старый режим: GoogleVideo Micro, остальные Combined</option></select></label>
             <p>В новых областях остальные целевые домены идут без фрагментации. example.com всегда Direct. Режимы Direct и Combined не зависят от области Micro.</p>
@@ -669,7 +679,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.3</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.4</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
@@ -685,12 +695,15 @@ function App() {
             <label className="form-field">
               <span>Режим локального прокси</span>
               <select disabled={directBusy || direct?.active}
-                value={(direct?.active ? direct.control : control) ? "control" : "rnmd"}
-                onChange={event => setControl(event.target.value === "control")}>
+                value={direct?.active ? direct.profile : profile}
+                onChange={event => setProfile(event.target.value as DirectProfile)}>
+                <option value="paced">Отправка частями · пауза 10 мс</option>
                 <option value="control">Контроль · HTTPS без изменения TLS</option>
                 <option value="rnmd">RNMD · обработка ClientHello из версии 0.2</option>
               </select>
             </label>
+            {(direct?.active ? direct.profile : profile) === "paced" &&
+              <p>Прокси передаёт начало TLS-соединения за несколько записей в сокет, сохраняя исходные байты. Дальше данные идут без добавленных пауз.</p>}
             <p>Монитор сравнит прямое подключение и выбранный режим для девяти доменов каждые 10 секунд.</p>
             <label><input type="checkbox" checked={direct?.active ? direct.system_pac : routeWindows}
               disabled={directBusy || direct?.active} onChange={event => setRouteWindows(event.target.checked)}/> Подключить приложения через системный PAC Windows</label>
@@ -700,7 +713,9 @@ function App() {
             {directError && <p role="alert">{directError}</p>}
             {direct && direct.session > 0 && <dl className="direct-details">
               <div><dt>Соединения</dt><dd>{direct.connected}</dd></div>
-              <div><dt>Изменённые ClientHello</dt><dd>{direct.modified}</dd></div>
+              {direct.profile === "paced"
+                ? <div><dt>Отправлено частями</dt><dd>{direct.paced}</dd></div>
+                : <div><dt>Изменённые ClientHello</dt><dd>{direct.modified}</dd></div>}
               <div><dt>Ответы сервера</dt><dd>{direct.responses}</dd></div>
             </dl>}
             <div className="monitor-actions">
@@ -732,8 +747,10 @@ function App() {
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
           </section>
           {direct?.active && <section className="panel settings-panel">
-            <div className="panel-heading"><div><h3>{direct.control ? "Контроль · TLS без изменений" : "RNMD Direct"} · {direct.system_pac ? "Windows PAC" : "только проверка"}</h3>
-              <p>Изменено ClientHello за сеанс · {direct.modified}</p></div>
+            <div className="panel-heading"><div><h3>{profileLabels[direct.profile]} · {direct.system_pac ? "Windows PAC" : "только проверка"}</h3>
+              <p>{direct.profile === "paced"
+                ? "Соединений с отправкой частями · " + direct.paced
+                : "Изменено ClientHello за сеанс · " + direct.modified}</p></div>
               <button className="button secondary" disabled={directBusy} onClick={() => void directCommand("stop")}>Остановить RNMD</button>
             </div>
             {directError && <p role="alert">{directError}</p>}

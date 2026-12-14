@@ -1,6 +1,7 @@
 //! Explicit loopback CONNECT/PAC test transport. No transparent interception or MITM.
 use serde::Serialize;
 use crate::diagnostics::{ProbeRegistry, ProbeTrace};
+use crate::direct_obfuscation::{paced_chunks, Profile, WRITE_GAP};
 use std::time::Instant;
 use crate::double_split::{self,PacketStats};
 use std::{collections::VecDeque, io, sync::{Arc, Mutex as StdMutex, atomic::{AtomicU64, Ordering}}, time::Duration};
@@ -67,7 +68,7 @@ fn sni(b: &[u8]) -> Option<(usize, &str)> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode { Rnmd, Direct, Micro(usize), Combined, DoubleSplit, PacketOnly, CombinedPacket, Hybrid }
+enum Mode { Paced, Rnmd, Direct, Micro(usize), Combined, DoubleSplit, PacketOnly, CombinedPacket, Hybrid }
 fn mode(n: u16) -> Result<Mode,String> {
     match n { 0 => Ok(Mode::Direct), 2|4|8|16|32|64|128|256|512|1024 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), 200 => Ok(Mode::DoubleSplit), 201 => Ok(Mode::PacketOnly), 202 => Ok(Mode::Hybrid), _ => Err("Неизвестный режим TLS.".into()) }
 }
@@ -93,7 +94,7 @@ fn effective(host:&str, selected:Mode, scope:Scope)->Mode{
     }
 }
 fn mode_label(m:Mode)->String{
-    match m {Mode::Rnmd=>"RNMD Direct".into(),Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B"),Mode::DoubleSplit=>"RNMD DoubleSplit".into(),Mode::PacketOnly=>"RNMD TCP Only".into(),Mode::CombinedPacket=>"Combined + TCP".into(),Mode::Hybrid=>"RNMD Hybrid".into()}
+    match m {Mode::Paced=>"RNMD Paced".into(),Mode::Rnmd=>"RNMD Direct".into(),Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B"),Mode::DoubleSplit=>"RNMD DoubleSplit".into(),Mode::PacketOnly=>"RNMD TCP Only".into(),Mode::CombinedPacket=>"Combined + TCP".into(),Mode::Hybrid=>"RNMD Hybrid".into()}
 }
 fn packet_mode(m:Mode)->bool{matches!(m,Mode::DoubleSplit|Mode::PacketOnly|Mode::CombinedPacket)}
 const HYBRID_MODES:[Mode;4]=[Mode::PacketOnly,Mode::CombinedPacket,Mode::DoubleSplit,Mode::Direct];
@@ -138,7 +139,7 @@ fn record(header: &[u8], bytes: &[u8]) -> Vec<u8> {
 }
 fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
     let original = || vec![b.to_vec()];
-    if matches!(m,Mode::Direct|Mode::PacketOnly|Mode::Hybrid) || b.len() > 16389 { return original(); }
+    if matches!(m,Mode::Direct|Mode::Paced|Mode::PacketOnly|Mode::Hybrid) || b.len() > 16389 { return original(); }
     let Some((pos, name)) = sni(b) else { return original(); };
     if !name.eq_ignore_ascii_case(host) || !allowed(host) { return original(); }
     let payload = &b[5..];
@@ -172,7 +173,7 @@ struct GroupSnapshot {
 impl GroupCounters {
     fn applied(&self,m:Mode,modified:bool){
         let c=match (m,modified) {
-            (Mode::Rnmd,true)=>&self.rnmd,
+            (Mode::Rnmd | Mode::Paced,true)=>&self.rnmd,
             (Mode::Direct,_)=>&self.direct,
             (Mode::Micro(_),true)=>&self.micro,
             (Mode::Combined,true)=>&self.combined,
@@ -196,6 +197,7 @@ struct Counters {
     hybrid:[HybridGroup;4],
     accepted: AtomicU64, connected: AtomicU64, split: AtomicU64,
     writes: AtomicU64, errors: AtomicU64,
+    paced: AtomicU64,
     pac_requests: AtomicU64, denied: AtomicU64,
     bytes_up: AtomicU64, bytes_down: AtomicU64,
     responses: AtomicU64, no_response: AtomicU64, clean_eof: AtomicU64,
@@ -222,19 +224,32 @@ pub struct LabStatus {
 }
 const RNMD_MODE: u16 = 300;
 const RNMD_CONTROL: u16 = 301;
+const RNMD_PACED: u16 = 302;
+
+fn rnmd_profile(strategy: u16) -> Option<Profile> {
+    match strategy {
+        RNMD_MODE => Some(Profile::Rnmd),
+        RNMD_CONTROL => Some(Profile::Control),
+        RNMD_PACED => Some(Profile::Paced),
+        _ => None,
+    }
+}
 struct Runtime { session: u64, job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, scope: Scope, system_pac: bool, pac_note: crate::system_pac::Note }
 #[derive(Default)]
 pub struct LabState(Mutex<Option<Runtime>>);
 impl LabState {
     pub(crate) async fn rnmd_status(&self) -> crate::direct_obfuscation::Transport {
         let state = self.0.lock().await;
-        let Some(runtime) = state.as_ref().filter(|r| matches!(r.mode, RNMD_MODE | RNMD_CONTROL)) else {
+        let Some(runtime) = state.as_ref() else { return Default::default(); };
+        let Some(profile) = rnmd_profile(runtime.mode) else {
             return Default::default();
         };
         let status = snapshot(Some(runtime));
         crate::direct_obfuscation::Transport {
             session: runtime.session,
-            control: runtime.mode == RNMD_CONTROL,
+            profile,
+            control: profile == Profile::Control,
+            paced: runtime.stats.paced.load(Ordering::Relaxed),
             probes: runtime.stats.probes.clone(),
             active: status.active,
             system_pac: status.system_pac,
@@ -363,9 +378,28 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
     let mut b = header.to_vec();
     b.resize(5+len,0);
     src.read_exact(&mut b[5..]).await.map_err(|e|stage("client TLS record",e))?;
+    let valid = allowed(host) && sni(&b).is_some_and(|(_, name)| name.eq_ignore_ascii_case(host));
+    if m == Mode::Paced && valid {
+        let began = Instant::now();
+        let chunks = paced_chunks(&b);
+        let count = chunks.len();
+        for (index, chunk) in chunks.enumerate() {
+            if index > 0 {
+                tokio::time::sleep(WRITE_GAP).await;
+            }
+            write_up(dst, chunk, stats, trace).await?;
+            stats.writes.fetch_add(1, Ordering::Relaxed);
+            trace.update(|p| p.paced_writes += 1);
+        }
+        let elapsed_ms = began.elapsed().as_millis() as u64;
+        trace.update(|p| p.paced_ms = Some(elapsed_ms));
+        stats.paced.fetch_add(1, Ordering::Relaxed);
+        g.applied(m, true);
+        stats.event(format!("{label}: RNMD Paced, {count} writes, {elapsed_ms} ms"));
+        return Ok(None);
+    }
     let parts = plan(&b,host,m);
     let modified = parts.len()>1;
-    let valid=sni(&b).is_some_and(|(_,name)|name.eq_ignore_ascii_case(host)) && allowed(host);
     // Packet-only keeps the TLS record byte-for-byte unchanged.
     let wants_packet=packet_mode(m) && valid;
     let guard=if wants_packet{
@@ -571,11 +605,11 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
 }
 
 // Both entry points hold MODE_LOCK so a start cannot race logout or another engine.
-pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool, control: bool) -> Result<(), String> {
-    let (strategy, mode) = if control {
-        (RNMD_CONTROL, Mode::Direct)
-    } else {
-        (RNMD_MODE, Mode::Rnmd)
+pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool, profile: Profile) -> Result<(), String> {
+    let (strategy, mode) = match profile {
+        Profile::Control => (RNMD_CONTROL, Mode::Direct),
+        Profile::Rnmd => (RNMD_MODE, Mode::Rnmd),
+        Profile::Paced => (RNMD_PACED, Mode::Paced),
     };
     start_transport(app, strategy, mode, Scope::All, system_pac).await?;
     Ok(())
@@ -598,8 +632,9 @@ async fn start_transport(
         Some(crate::system_pac::Guard::enable(&app,pac_note.clone())?)
     }else{None};
     let stats = Arc::new(Counters::default());
-    let rnmd = matches!(strategy, RNMD_MODE | RNMD_CONTROL);
+    let rnmd = rnmd_profile(strategy).is_some();
     stats.reason(match strategy {
+        RNMD_PACED => "Первая запись TLS отправляется частями с паузами.",
         RNMD_CONTROL => "Контрольный прокси запущен. TLS передаётся без изменений.",
         RNMD_MODE => "RNMD Direct запущен.",
         _ => "Локальный тестовый прокси запущен.",
@@ -688,6 +723,11 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn paced_https_through_local_connect() {
+        local_tls_round_trip(Mode::Paced).await;
+    }
+
+    #[tokio::test]
     async fn control_https_through_local_connect() {
         local_tls_round_trip(Mode::Direct).await;
     }
@@ -733,6 +773,7 @@ mod tests {
                     assert!(head.starts_with(&format!("CONNECT {host}:443 ")));
                     let trace = stats.probes.take(address);
                     let mut outgoing = TcpStream::connect(origin.local_addr().unwrap()).await.unwrap();
+                    outgoing.set_nodelay(true).unwrap();
                     incoming.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
                     let group = &stats.groups[group_index(host)];
                     trace.update(|p| p.connected_at = Some(Instant::now()));
@@ -764,6 +805,13 @@ mod tests {
             assert_eq!(stats.split.load(Ordering::Relaxed), u64::from(mode == Mode::Rnmd));
             probe.update(|p| {
                 assert_eq!(p.modified, mode == Mode::Rnmd);
+                if mode == Mode::Paced {
+                    assert!((2..=16).contains(&p.paced_writes));
+                    assert!(p.paced_ms.unwrap() >= (p.paced_writes - 1) * 10);
+                } else {
+                    assert_eq!(p.paced_writes, 0);
+                    assert!(p.paced_ms.is_none());
+                }
                 assert!(p.first_reply_ms.is_some());
                 assert!(p.bytes_up > 0 && p.bytes_down > 0);
             });
@@ -772,6 +820,26 @@ mod tests {
 
     #[tokio::test]
     async fn control_forwards_client_hello_byte_for_byte() {
+        verify_stream(Mode::Direct, "discord.com", false).await;
+    }
+
+    #[tokio::test]
+    async fn paced_preserves_bytes_and_leaves_following_data_alone() {
+        verify_stream(Mode::Paced, "discord.com", true).await;
+        verify_stream(Mode::Paced, "www.youtube.com", false).await;
+    }
+
+    #[test]
+    fn large_hello_has_bounded_write_count() {
+        for size in [75, 300, 512, 513, 2048, 16389] {
+            let input = vec![1u8; size];
+            let chunks = paced_chunks(&input);
+            assert!((2..=16).contains(&chunks.len()));
+            assert_eq!(chunks.flatten().copied().collect::<Vec<_>>(), input);
+        }
+    }
+
+    async fn verify_stream(mode: Mode, host: &str, paced: bool) {
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
@@ -781,18 +849,25 @@ mod tests {
         let stats = Counters::default();
         let group = &stats.groups[group_index("discord.com")];
         let trace = ProbeTrace::new();
-        let input = hello("discord.com");
+        let mut input = hello("discord.com");
+        let chunks = paced_chunks(&input).len();
+        input.extend_from_slice(b"following bytes");
         client.write_all(&input).await.unwrap();
         client.shutdown().await.unwrap();
         let seen = std::sync::atomic::AtomicBool::new(false);
-        first_record(&mut incoming, &mut outgoing, "discord.com", Mode::Direct,
+        first_record(&mut incoming, &mut outgoing, host, mode,
             &stats, "control", group, &trace).await.unwrap();
         relay(incoming, outgoing, false, &stats, "control", &seen, group, None, None, &trace).await.unwrap();
         let mut received = Vec::new();
         server.read_to_end(&mut received).await.unwrap();
         assert_eq!(input, received);
         assert_eq!(stats.split.load(Ordering::Relaxed), 0);
-        trace.update(|p| assert_eq!(p.bytes_up, input.len() as u64));
+        assert_eq!(stats.paced.load(Ordering::Relaxed), u64::from(paced));
+        trace.update(|p| {
+            assert_eq!(p.bytes_up, input.len() as u64);
+            assert_eq!(p.paced_writes, if paced { chunks as u64 } else { 0 });
+            assert!(!p.modified);
+        });
     }
 
     #[test] fn micro_preserves_handshake() {

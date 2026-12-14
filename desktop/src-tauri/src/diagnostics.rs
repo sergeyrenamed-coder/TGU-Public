@@ -74,6 +74,8 @@ pub(crate) struct ProxyDetails {
     pub bytes_up: u64,
     pub bytes_down: u64,
     pub modified: bool,
+    pub paced_writes: u64,
+    pub paced_ms: Option<u64>,
     pub first_reply_ms: Option<u64>,
     pub error: Option<String>,
     #[serde(skip)]
