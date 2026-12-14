@@ -16,7 +16,14 @@ npm install
 npm run tauri dev
 ```
 
-## Current milestone — 0.3.0: local MTProto relay
+## Current milestone — 0.4.4: autonomous Network Monitor
+
+- Independent Windows Network Monitor, separate from Telegram upstream health checks.
+- Checks all diagnostic targets every 10 seconds: Telegram/control HTTPS hosts and Telegram DC reference IPv4/IPv6 endpoints on TCP 80/443.
+- Saves local JSONL snapshots under the TGU application data directory at `network-monitor/network-monitor.jsonl`; rotates at 10 MB and keeps one previous segment.
+- Runs without changing proxy selection, system routes, DNS settings, or traffic from other applications.
+
+## Telegram proxy engine — current behavior
 
 - Starts a loopback-only MTProto endpoint at `127.0.0.1:1443`; it does not require administrator rights or create a system-wide VPN adapter.
 - Creates a random 16-byte local MTProxy secret and stores it in Windows Credential Manager. The same local `tg://proxy` link remains valid after restarting TGU.
