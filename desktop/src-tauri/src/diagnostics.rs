@@ -71,6 +71,15 @@ const NETWORK_HOSTS: &[&str] = &[
     "t.me",
     "example.com",
     "www.cloudflare.com",
+    "www.youtube.com",
+    "youtu.be",
+    "i.ytimg.com",
+    "youtubei.googleapis.com",
+    "redirector.googlevideo.com",
+    "discord.com",
+    "gateway.discord.gg",
+    "cdn.discordapp.com",
+    "media.discordapp.net",
 ];
 
 async fn check_network_host(host: &'static str) -> NetworkCheck {
@@ -96,6 +105,7 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
     let client = match reqwest::Client::builder()
         .connect_timeout(TCP_TIMEOUT)
         .timeout(HTTP_TIMEOUT)
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .user_agent("TGU-Desktop-Diagnostics/0.4")
         .build()
@@ -155,6 +165,7 @@ async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
 
 #[tauri::command]
 pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, String> {
+    let network_future = async {
     let mut network_tasks = futures_util::stream::FuturesUnordered::new();
     for host in NETWORK_HOSTS {
         network_tasks.push(check_network_host(host));
@@ -165,6 +176,9 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
     }
     network_checks.sort_by(|a, b| a.host.cmp(&b.host));
 
+    network_checks
+    };
+    let dc_future = async {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(DC_PARALLELISM));
     let mut dc_tasks = futures_util::stream::FuturesUnordered::new();
     for target in TARGETS.iter().copied() {
@@ -191,6 +205,10 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
             .then_with(|| a.port.cmp(&b.port))
     });
 
+    Ok::<_, String>(dc_checks)
+    };
+    let (network_checks, dc_checks) = tokio::join!(network_future, dc_future);
+    let dc_checks = dc_checks?;
     let network_successes = network_checks.iter().filter(|check| check.tls_http).count();
     let dc_successes = dc_checks.iter().filter(|check| check.reachable).count();
     Ok(DiagnosticsSnapshot {
@@ -215,6 +233,6 @@ mod tests {
             assert!(labels.contains(dc));
         }
         assert!(TARGETS.iter().any(|target| target.family == "IPv6"));
-        assert_eq!(NETWORK_HOSTS.len(), 6);
+        assert_eq!(NETWORK_HOSTS.len(), 15);
     }
 }
