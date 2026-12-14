@@ -10,6 +10,13 @@ const DC_PARALLELISM: usize = 8;
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkCheck {
     pub host: String,
+    pub dns_ms: Option<u64>,
+    pub tcp_ms: Option<u64>,
+    pub https_ms: Option<u64>,
+    pub resolved_ips: Vec<String>,
+    pub remote_address: Option<String>,
+    pub local_address: Option<String>,
+    pub failed_stage: Option<String>,
     pub tcp_443: bool,
     pub tls_http: bool,
     pub http_status: Option<u16>,
@@ -99,66 +106,70 @@ fn classify_io(error: &std::io::Error) -> &'static str {
 
 async fn check_network_host(host: &'static str) -> NetworkCheck {
     let started = Instant::now();
-    let tcp = timeout(TCP_TIMEOUT, TcpStream::connect((host, 443))).await;
-    let tcp_443 = matches!(tcp, Ok(Ok(_)));
-    if !tcp_443 {
-        let outcome = match &tcp { Err(_) => "timeout", Ok(Err(e)) => classify_io(e), _ => "ok" };
-        let detail = match tcp {
-            Err(_) => "TCP/443 timed out".to_string(),
-            Ok(Err(error)) => format!("TCP/443 failed: {error}"),
-            Ok(Ok(_)) => "TCP/443 connected".to_string(),
-        };
-        return NetworkCheck {
-            host: host.into(),
-            tcp_443: false,
-            tls_http: false,
-            http_status: None,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            detail,
-            outcome: outcome.into(),
-        };
-    }
-
-    let client = match reqwest::Client::builder()
-        .connect_timeout(TCP_TIMEOUT)
-        .timeout(HTTP_TIMEOUT)
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("TGU-Desktop-Diagnostics/0.4")
-        .build()
-    {
-        Ok(client) => client,
-        Err(error) => return NetworkCheck {
-            host: host.into(),
-            tcp_443: true,
-            tls_http: false,
-            http_status: None,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: format!("HTTP client error: {error}"),
-            outcome: "client_error".into(),
-        },
+    let mut check = NetworkCheck {
+        host: host.into(), dns_ms: None, tcp_ms: None, https_ms: None,
+        resolved_ips: vec![], remote_address: None, local_address: None,
+        failed_stage: None, tcp_443: false, tls_http: false, http_status: None,
+        elapsed_ms: 0, detail: String::new(), outcome: String::new(),
     };
-
-    match client.get(format!("https://{host}/")).send().await {
-        Ok(response) => NetworkCheck {
-            host: host.into(),
-            tcp_443: true,
-            tls_http: true,
-            http_status: Some(response.status().as_u16()),
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: format!("TCP + TLS established; HTTP {}", response.status().as_u16()),
-            outcome: "http_response".into(),
-        },
-        Err(error) => NetworkCheck {
-            host: host.into(),
-            tcp_443: true,
-            tls_http: false,
-            http_status: None,
-            elapsed_ms: started.elapsed().as_millis() as u64,
-            detail: format!("TCP connected; TLS/HTTP failed: {error}"),
-            outcome: if error.is_timeout() { "timeout" } else { "tls_http_error" }.into(),
-        },
+    macro_rules! fail {
+        ($stage:expr, $outcome:expr, $detail:expr) => {{
+            check.failed_stage = Some($stage.into());
+            check.outcome = $outcome.into();
+            check.detail = $detail;
+            check.elapsed_ms = started.elapsed().as_millis() as u64;
+            return check;
+        }};
     }
+    let dns = timeout(TCP_TIMEOUT, tokio::net::lookup_host((host, 443))).await;
+    check.dns_ms = Some(started.elapsed().as_millis() as u64);
+    let addresses: Vec<SocketAddr> = match dns {
+        Ok(Ok(iter)) => iter.collect(),
+        Ok(Err(e)) => fail!("dns", "dns_error", e.to_string()),
+        Err(_) => fail!("dns", "timeout", "DNS timed out".into()),
+    };
+    check.resolved_ips = addresses.iter().map(|a| a.ip().to_string()).collect();
+    check.resolved_ips.sort();
+    check.resolved_ips.dedup();
+    if addresses.is_empty() { fail!("dns", "dns_empty", "No DNS addresses".into()); }
+    let tcp_start = Instant::now();
+    let tcp = timeout(TCP_TIMEOUT, TcpStream::connect(addresses.as_slice())).await;
+    check.tcp_ms = Some(tcp_start.elapsed().as_millis() as u64);
+    let stream = match tcp {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => fail!("tcp", classify_io(&e), e.to_string()),
+        Err(_) => fail!("tcp", "timeout", "TCP/443 timed out".into()),
+    };
+    check.tcp_443 = true;
+    check.local_address = stream.local_addr().ok().map(|a| a.ip().to_string());
+    let remote = match stream.peer_addr() {
+        Ok(a) => a,
+        Err(e) => fail!("tcp", "network_error", e.to_string()),
+    };
+    check.remote_address = Some(remote.ip().to_string());
+    drop(stream);
+    let client = match reqwest::Client::builder()
+        .connect_timeout(TCP_TIMEOUT).timeout(HTTP_TIMEOUT).no_proxy()
+        .resolve(host, remote)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent("TGU-Desktop-Diagnostics/0.4").build() {
+        Ok(client) => client,
+        Err(e) => fail!("https", "client_error", e.to_string()),
+    };
+    let https_start = Instant::now();
+    let response = client.get(format!("https://{host}/")).send().await;
+    check.https_ms = Some(https_start.elapsed().as_millis() as u64);
+    match response {
+        Ok(response) => {
+            check.tls_http = true;
+            check.http_status = Some(response.status().as_u16());
+            check.outcome = "http_response".into();
+            check.detail = format!("HTTP {}", response.status().as_u16());
+        }
+        Err(e) => fail!("https", if e.is_timeout() { "timeout" } else { "tls_http_error" }, e.to_string()),
+    }
+    check.elapsed_ms = started.elapsed().as_millis() as u64;
+    check
 }
 
 async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
