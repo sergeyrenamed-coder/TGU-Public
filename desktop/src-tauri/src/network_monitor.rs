@@ -178,12 +178,17 @@ pub fn network_monitor_start(
             let lab = serde_json::to_value(crate::dpi_lab::dpi_lab_status(task_app.clone()).await).unwrap_or_default();
             let reference = serde_json::to_value(crate::dpi_reference::dpi_reference_status(task_app.clone()).await).unwrap_or_default();
             let mode = format!("DPI Lab: {}; Reference: {}", if lab["active"].as_bool() == Some(true) { format!("{} / {}", lab["mode"], lab["scope"]) } else { "off".into() }, if reference["active"].as_bool() == Some(true) { reference["strategy"].to_string() } else { "off".into() });
+            let direct = crate::direct_obfuscation::direct_engine_status(task_app.clone()).await;
+            let phase = if direct.phase.is_empty() { "idle" } else { direct.phase.as_str() };
+            let mode = format!("{mode}; RNMD: {phase}");
             if let Ok(mut current) = shared.mode.lock() { *current = mode.clone(); }
             match diagnostics::diagnostics_run(task_app.clone()).await {
                 Ok(snapshot) => {
                     let mut record = serde_json::to_value(&snapshot).unwrap_or_default();
                     record["monitor_version"] = serde_json::json!("0.3");
                     record["dpi_mode"] = serde_json::json!(&mode);
+                    record["rnmd_active"] = serde_json::json!(direct.active);
+                    record["rnmd_phase"] = serde_json::json!(&direct.phase);
                     match append_snapshot(&path, &record) {
                         Ok(()) => {
                             shared.cycles.fetch_add(1, Ordering::SeqCst);
