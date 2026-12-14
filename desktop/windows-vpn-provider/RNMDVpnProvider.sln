@@ -17,8 +17,10 @@ Global
 	GlobalSection(ProjectConfigurationPlatforms) = postSolution
 		{A3F2B84A-1B4D-4A4D-9F3E-0A5A43A8C001}.Debug|x64.ActiveCfg = Debug|x64
 		{A3F2B84A-1B4D-4A4D-9F3E-0A5A43A8C001}.Debug|x64.Build.0 = Debug|x64
+		{A3F2B84A-1B4D-4A4D-9F3E-0A5A43A8C001}.Debug|x64.Deploy.0 = Debug|x64
 		{A3F2B84A-1B4D-4A4D-9F3E-0A5A43A8C001}.Release|x64.ActiveCfg = Release|x64
 		{A3F2B84A-1B4D-4A4D-9F3E-0A5A43A8C001}.Release|x64.Build.0 = Release|x64
+		{A3F2B84A-1B4D-4A4D-9F3E-0A5A43A8C001}.Release|x64.Deploy.0 = Release|x64
 		{B2C7F39E-4C14-4D0B-93E6-7E3D0C9A0002}.Debug|x64.ActiveCfg = Debug|x64
 		{B2C7F39E-4C14-4D0B-93E6-7E3D0C9A0002}.Debug|x64.Build.0 = Debug|x64
 		{B2C7F39E-4C14-4D0B-93E6-7E3D0C9A0002}.Release|x64.ActiveCfg = Release|x64

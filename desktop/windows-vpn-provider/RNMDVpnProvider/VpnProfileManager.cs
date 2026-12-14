@@ -1,6 +1,7 @@
 using System;
 using System.Threading.Tasks;
 using Windows.ApplicationModel;
+using Windows.Networking;
 using Windows.Networking.Vpn;
 
 namespace RNMDVpnProvider
@@ -46,6 +47,8 @@ namespace RNMDVpnProvider
                     "<rnmd><mode>diagnostic-only</mode><route>198.18.0.0/15</route><transport>udp-loopback</transport></rnmd>"
             };
             profile.ServerUris.Add(new Uri("http://127.0.0.1:18440"));
+            // Explicit split route: the rest of the machine must stay on the physical adapter.
+            profile.Routes.Add(new VpnRoute(new HostName("198.18.0.0"), 15));
 
             var result = await Agent.AddProfileFromObjectAsync(profile);
             if (result != VpnManagementErrorStatus.Ok)
