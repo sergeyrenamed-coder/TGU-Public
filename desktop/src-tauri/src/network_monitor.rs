@@ -1,0 +1,196 @@
+use crate::diagnostics::{self, DiagnosticsSnapshot};
+use serde::Serialize;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::task::JoinHandle;
+
+const INTERVAL_SECONDS: u64 = 10;
+const MAX_EXPORT_BYTES: u64 = 10 * 1024 * 1024;
+
+#[derive(Default)]
+struct Shared {
+    running: AtomicBool,
+    generation: AtomicU64,
+    cycles: AtomicU64,
+    latest: Mutex<Option<DiagnosticsSnapshot>>,
+    last_error: Mutex<Option<String>>,
+    output_path: Mutex<Option<String>>,
+    task: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default)]
+pub struct NetworkMonitorState {
+    shared: Arc<Shared>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct NetworkMonitorView {
+    pub running: bool,
+    pub interval_seconds: u64,
+    pub targets: &'static str,
+    pub storage_mode: &'static str,
+    pub output_path: Option<String>,
+    pub cycles: u64,
+    pub latest: Option<DiagnosticsSnapshot>,
+    pub last_error: Option<String>,
+}
+
+fn read_lock<T: Clone>(lock: &Mutex<T>) -> T {
+    lock.lock().map(|value| value.clone()).unwrap_or_else(|_| {
+        panic!("Network monitor state lock poisoned")
+    })
+}
+
+fn view(shared: &Shared) -> NetworkMonitorView {
+    NetworkMonitorView {
+        running: shared.running.load(Ordering::SeqCst),
+        interval_seconds: INTERVAL_SECONDS,
+        targets: "all",
+        storage_mode: "local_export",
+        output_path: read_lock(&shared.output_path),
+        cycles: shared.cycles.load(Ordering::SeqCst),
+        latest: read_lock(&shared.latest),
+        last_error: read_lock(&shared.last_error),
+    }
+}
+
+fn export_path(app: &AppHandle) -> Result<PathBuf, String> {
+    let dir = app.path().app_data_dir()
+        .map_err(|error| format!("App data directory: {error}"))?
+        .join("network-monitor");
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Create Network Monitor export directory: {error}"))?;
+    Ok(dir.join("network-monitor.jsonl"))
+}
+
+fn append_snapshot(path: &PathBuf, snapshot: &DiagnosticsSnapshot) -> Result<(), String> {
+    if let Ok(metadata) = fs::metadata(path) {
+        if metadata.len() >= MAX_EXPORT_BYTES {
+            let rotated = path.with_extension("jsonl.1");
+            let _ = fs::remove_file(&rotated);
+            fs::rename(path, rotated)
+                .map_err(|error| format!("Rotate Network Monitor export: {error}"))?;
+        }
+    }
+
+    let mut file = OpenOptions::new().create(true).append(true).open(path)
+        .map_err(|error| format!("Open Network Monitor export: {error}"))?;
+    serde_json::to_writer(&mut file, snapshot)
+        .map_err(|error| format!("Serialize Network Monitor snapshot: {error}"))?;
+    file.write_all(b"\n")
+        .map_err(|error| format!("Append Network Monitor snapshot: {error}"))?;
+    file.flush().map_err(|error| format!("Flush Network Monitor export: {error}"))
+}
+
+#[tauri::command]
+pub fn network_monitor_status(state: State<'_, NetworkMonitorState>) -> NetworkMonitorView {
+    view(&state.shared)
+}
+
+#[tauri::command]
+pub fn network_monitor_start(
+    app: AppHandle,
+    state: State<'_, NetworkMonitorState>,
+) -> Result<NetworkMonitorView, String> {
+    if state.shared.running.swap(true, Ordering::SeqCst) {
+        return Ok(view(&state.shared));
+    }
+
+    let path = match export_path(&app) {
+        Ok(path) => path,
+        Err(error) => {
+            state.shared.running.store(false, Ordering::SeqCst);
+            return Err(error);
+        }
+    };
+    *state.shared.output_path.lock().map_err(|_| "Network monitor path lock poisoned".to_string())? =
+        Some(path.to_string_lossy().to_string());
+    *state.shared.last_error.lock().map_err(|_| "Network monitor error lock poisoned".to_string())? = None;
+
+    let generation = state.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let shared = state.shared.clone();
+    let task_app = app.clone();
+    let task = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(INTERVAL_SECONDS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            ticker.tick().await;
+            if !shared.running.load(Ordering::SeqCst)
+                || shared.generation.load(Ordering::SeqCst) != generation
+            {
+                break;
+            }
+
+            match diagnostics::diagnostics_run(task_app.clone()).await {
+                Ok(snapshot) => {
+                    match append_snapshot(&path, &snapshot) {
+                        Ok(()) => {
+                            shared.cycles.fetch_add(1, Ordering::SeqCst);
+                            if let Ok(mut latest) = shared.latest.lock() {
+                                *latest = Some(snapshot);
+                            }
+                            if let Ok(mut error) = shared.last_error.lock() {
+                                *error = None;
+                            }
+                        }
+                        Err(error) => {
+                            if let Ok(mut last_error) = shared.last_error.lock() {
+                                *last_error = Some(error);
+                            }
+                        }
+                    }
+                }
+                Err(error) => {
+                    if let Ok(mut last_error) = shared.last_error.lock() {
+                        *last_error = Some(error);
+                    }
+                }
+            }
+
+            let payload = NetworkMonitorView {
+                running: shared.running.load(Ordering::SeqCst),
+                interval_seconds: INTERVAL_SECONDS,
+                targets: "all",
+                storage_mode: "local_export",
+                output_path: shared.output_path.lock().ok().and_then(|value| value.clone()),
+                cycles: shared.cycles.load(Ordering::SeqCst),
+                latest: shared.latest.lock().ok().and_then(|value| value.clone()),
+                last_error: shared.last_error.lock().ok().and_then(|value| value.clone()),
+            };
+            let _ = task_app.emit("network-monitor-update", payload);
+        }
+
+        shared.running.store(false, Ordering::SeqCst);
+        let payload = NetworkMonitorView {
+            running: false,
+            interval_seconds: INTERVAL_SECONDS,
+            targets: "all",
+            storage_mode: "local_export",
+            output_path: shared.output_path.lock().ok().and_then(|value| value.clone()),
+            cycles: shared.cycles.load(Ordering::SeqCst),
+            latest: shared.latest.lock().ok().and_then(|value| value.clone()),
+            last_error: shared.last_error.lock().ok().and_then(|value| value.clone()),
+        };
+        let _ = task_app.emit("network-monitor-update", payload);
+    });
+
+    *state.shared.task.lock().map_err(|_| "Network monitor task lock poisoned".to_string())? = Some(task);
+    Ok(view(&state.shared))
+}
+
+#[tauri::command]
+pub fn network_monitor_stop(state: State<'_, NetworkMonitorState>) -> NetworkMonitorView {
+    state.shared.running.store(false, Ordering::SeqCst);
+    state.shared.generation.fetch_add(1, Ordering::SeqCst);
+    view(&state.shared)
+}
