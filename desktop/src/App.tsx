@@ -58,7 +58,9 @@ type DiagnosticsSnapshot = {
   dc_successes: number;
   dc_total: number;
 };
+type MonitorPoint = { timestamp: number; telegram: number; youtube: number; discord: number; control: number; dc: number };
 type NetworkMonitorView = {
+  history: MonitorPoint[];
   running: boolean;
   interval_seconds: number;
   targets: string;
@@ -532,7 +534,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "network-monitor" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor</h1><p>Автономная проверка доступности сети, Telegram и DC без изменения маршрутизации.</p></div>
+            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
             <div className="monitor-actions">
               <button className="button secondary" disabled={networkMonitorBusy} onClick={() => void refreshNetworkMonitor()}><RefreshCw size={14}/>Обновить</button>
               {networkMonitor?.running
@@ -552,6 +554,10 @@ function App() {
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
           </section>
           {networkMonitor?.last_error && <section className="panel monitor-error"><div className="diagnostic-row"><span className="diagnostic-dot"/><div><b>Ошибка мониторинга</b><small>{networkMonitor.last_error}</small></div></div></section>}
+          {networkMonitor && networkMonitor.history?.length > 0 && <section className="panel" style={{paddingBottom:16,marginBottom:14}}>
+            <div className="panel-heading"><div><h3>История доступности</h3><p>Последние 120 циклов · доля ответивших целей</p></div></div>
+            {([{key:"telegram",label:"Telegram",max:4},{key:"youtube",label:"YouTube",max:5},{key:"discord",label:"Discord",max:4},{key:"control",label:"Контроль",max:2},{key:"dc",label:"Telegram DC",max:26}] as const).map(group => <div key={group.key} style={{marginBottom:12}}><small>{group.label}</small><svg viewBox="0 0 360 44" width="100%" height="44" preserveAspectRatio="none" role="img" aria-label={group.label}><path d="M0 43 H360 M0 1 H360" stroke="#333" fill="none"/><polyline fill="none" stroke="#ddd" strokeWidth="1.5" points={networkMonitor.history.map((p,i)=>`${i*360/Math.max(1,networkMonitor.history.length-1)},${43-42*p[group.key]/group.max}`).join(" ")}/></svg></div>)}
+          </section>}
           {networkMonitor?.latest ? <>
             <div className="catalog-summary">
               <div><span>HTTPS / TLS</span><strong>{networkMonitor.latest.network_successes} / {networkMonitor.latest.network_total}</strong></div>
