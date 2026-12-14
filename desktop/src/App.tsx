@@ -7,7 +7,7 @@ import {
   Activity, Bookmark, CheckCircle2, ChevronRight, CircleHelp,
   ExternalLink, Globe2, Heart, History, LayoutDashboard, LoaderCircle,
   Network, Plus, Power, RefreshCw, Save, Search, Server, Settings,
-  SlidersHorizontal, Star, Trash2, Wifi, X, XCircle, Radar, Download,
+  ShieldCheck, SlidersHorizontal, Star, Trash2, Wifi, X, XCircle, Radar, Download,
   PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square
 } from "lucide-react";
 
