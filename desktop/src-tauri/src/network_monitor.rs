@@ -22,6 +22,7 @@ struct Shared {
     generation: AtomicU64,
     cycles: AtomicU64,
     latest: Mutex<Option<DiagnosticsSnapshot>>,
+    history: Mutex<Vec<HistoryPoint>>,
     last_error: Mutex<Option<String>>,
     output_path: Mutex<Option<String>>,
     task: Mutex<Option<JoinHandle<()>>>,
@@ -33,6 +34,9 @@ pub struct NetworkMonitorState {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct HistoryPoint { timestamp: u64, telegram: usize, youtube: usize, discord: usize, control: usize, dc: usize }
+
+#[derive(Debug, Clone, Serialize)]
 pub struct NetworkMonitorView {
     pub running: bool,
     pub interval_seconds: u64,
@@ -42,6 +46,7 @@ pub struct NetworkMonitorView {
     pub cycles: u64,
     pub latest: Option<DiagnosticsSnapshot>,
     pub last_error: Option<String>,
+    pub history: Vec<HistoryPoint>,
 }
 
 fn read_lock<T: Clone + Default>(lock: &Mutex<T>) -> T {
@@ -58,6 +63,7 @@ fn view(shared: &Shared) -> NetworkMonitorView {
         cycles: shared.cycles.load(Ordering::SeqCst),
         latest: read_lock(&shared.latest),
         last_error: read_lock(&shared.last_error),
+        history: read_lock(&shared.history),
     }
 }
 
@@ -118,7 +124,10 @@ pub fn network_monitor_start(
     let shared = state.shared.clone();
     let task_app = app.clone();
     let task = tauri::async_runtime::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(INTERVAL_SECONDS));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
+            ticker.tick().await;
             if !shared.running.load(Ordering::SeqCst)
                 || shared.generation.load(Ordering::SeqCst) != generation
             {
@@ -130,6 +139,18 @@ pub fn network_monitor_start(
                     match append_snapshot(&path, &snapshot) {
                         Ok(()) => {
                             shared.cycles.fetch_add(1, Ordering::SeqCst);
+                            let mut point = HistoryPoint { timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
+                            for check in snapshot.network_checks.iter().filter(|c| c.tls_http) {
+                                let h = &check.host;
+                                if h.contains("telegram") || h == "t.me" { point.telegram += 1; }
+                                else if h.contains("discord") { point.discord += 1; }
+                                else if h.contains("youtube") || h.contains("youtu.be") || h.contains("ytimg") || h.contains("googlevideo") { point.youtube += 1; }
+                                else { point.control += 1; }
+                            }
+                            if let Ok(mut history) = shared.history.lock() {
+                                history.push(point);
+                                if history.len() > 120 { history.remove(0); }
+                            }
                             if let Ok(mut latest) = shared.latest.lock() {
                                 *latest = Some(snapshot);
                             }
@@ -154,7 +175,7 @@ pub fn network_monitor_start(
             let payload = view(&shared);
             let _ = task_app.emit("network-monitor-update", payload);
 
-            tokio::time::sleep(Duration::from_secs(INTERVAL_SECONDS)).await;
+
         }
 
         let _ = task_app.emit("network-monitor-update", view(&shared));
