@@ -5,7 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { listen } from "@tauri-apps/api/event";
 import { Activity, Bookmark, ChevronRight, CircleHelp, ExternalLink, LayoutDashboard, LoaderCircle, Power, RefreshCw, Server, Settings, X, PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square } from "lucide-react";
 
-type Section = "overview" | "diagnostics" | "network-monitor" | "settings" | "account" | "about" | "dpi";
+type Section = "direct-engine" | "overview" | "diagnostics" | "network-monitor" | "settings" | "account" | "about" | "dpi";
 type ReferenceProfile = { id: string; label: string; description: string };
 type ReferenceStatus = { active: boolean; available: boolean; directory: string; bundle: string; profiles: ReferenceProfile[]; strategy: string | null; message: string; exit_code: number | null; output: string };
 type HttpsCheck = { name: string; elapsed_ms: number; http_status: number | null; error: string | null };
@@ -90,7 +90,8 @@ type DesktopSettings = {
 const nav: { id: Section; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "overview", label: "Главная", icon: LayoutDashboard },
   { id: "diagnostics", label: "Диагностика", icon: Activity },
-  { id: "network-monitor", label: "Монитор сети", icon: Activity }
+  { id: "network-monitor", label: "Монитор сети", icon: Activity },
+  { id: "direct-engine", label: "RNMD Engine", icon: Activity }
 ];
 const initialStatus: EngineStatus = {
   engine_ready: false, upstream_healthy: false, telegram_connected: false,
@@ -103,6 +104,20 @@ const initialStatus: EngineStatus = {
 };
 
 function App() {
+  const [direct, setDirect] = useState<{active: boolean; phase: string; baseline: DiagnosticsSnapshot | null} | null>(null);
+  const [directBusy, setDirectBusy] = useState(false);
+  const [directError, setDirectError] = useState("");
+  async function directCommand(command: "start" | "stop" | "status") {
+    setDirectBusy(true);
+    setDirectError("");
+    try {
+      setDirect(await invoke<{active: boolean; phase: string; baseline: DiagnosticsSnapshot | null}>(`direct_engine_${command}`));
+    } catch (error) {
+      setDirectError(String(error));
+    } finally {
+      setDirectBusy(false);
+    }
+  }
   const [section, setSection] = useState<Section>("overview");
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
   const [appVersion, setAppVersion] = useState("0.4.4");
@@ -533,6 +548,17 @@ function App() {
             </section>
           </>}
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
+        </> : section === "direct-engine" ? <>
+          <section className="panel">
+            <h2>RNMD Direct Obfuscation Engine 0.1</h2>
+            <p>Экспериментальный модуль. Пока доступна только базовая диагностика; трафик не изменяется.</p>
+            <p>Состояние: {direct?.phase || "idle"} · Обработка трафика: {direct?.active ? "включена" : "выключена"}</p>
+            <button className="button primary" disabled={directBusy} onClick={() => void directCommand("start")}>Собрать базовую диагностику</button>
+            <button className="button secondary" disabled={directBusy} onClick={() => void directCommand("status")}>Обновить</button>
+            <button className="button secondary" disabled={directBusy} onClick={() => void directCommand("stop")}>Остановить</button>
+            {directError && <p role="alert">{directError}</p>}
+            {direct?.baseline && <p>HTTPS: {direct.baseline.network_successes}/{direct.baseline.network_total} · DC: {direct.baseline.dc_successes}/{direct.baseline.dc_total}</p>}
+          </section>
         </> : section === "network-monitor" ? <>
           <div className="page-heading">
             <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
