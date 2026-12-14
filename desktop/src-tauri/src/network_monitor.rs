@@ -44,10 +44,8 @@ pub struct NetworkMonitorView {
     pub last_error: Option<String>,
 }
 
-fn read_lock<T: Clone>(lock: &Mutex<T>) -> T {
-    lock.lock().map(|value| value.clone()).unwrap_or_else(|_| {
-        panic!("Network monitor state lock poisoned")
-    })
+fn read_lock<T: Clone + Default>(lock: &Mutex<T>) -> T {
+    lock.lock().map(|value| value.clone()).unwrap_or_default()
 }
 
 fn view(shared: &Shared) -> NetworkMonitorView {
@@ -170,7 +168,9 @@ pub fn network_monitor_start(
             let _ = task_app.emit("network-monitor-update", payload);
         }
 
-        shared.running.store(false, Ordering::SeqCst);
+        if shared.generation.load(Ordering::SeqCst) == generation {
+            shared.running.store(false, Ordering::SeqCst);
+        }
         let payload = NetworkMonitorView {
             running: false,
             interval_seconds: INTERVAL_SECONDS,
