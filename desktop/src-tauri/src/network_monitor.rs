@@ -172,7 +172,7 @@ pub fn network_monitor_start(
             shared.running.store(false, Ordering::SeqCst);
         }
         let payload = NetworkMonitorView {
-            running: false,
+            running: shared.running.load(Ordering::SeqCst),
             interval_seconds: INTERVAL_SECONDS,
             targets: "all",
             storage_mode: "local_export",
