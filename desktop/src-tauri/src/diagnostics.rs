@@ -225,8 +225,32 @@ async fn check_dc_target(target: DcTarget, port: u16) -> DcPortCheck {
     }
 }
 
+fn adapter_addresses() -> std::collections::HashMap<String, String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let output = std::process::Command::new("powershell.exe")
+            .creation_flags(0x08000000)
+            .args(["-NoProfile", "-NonInteractive", "-Command", "Get-NetIPAddress | Select-Object IPAddress,InterfaceAlias | ConvertTo-Json -Compress"])
+            .output();
+        if let Ok(output) = output {
+            if output.status.success() {
+                if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
+                    let rows = match value { serde_json::Value::Array(rows) => rows, row => vec![row] };
+                    return rows.iter().filter_map(|row| {
+                        let ip = row["IPAddress"].as_str()?.parse::<std::net::IpAddr>().ok()?.to_string();
+                        Some((ip, row["InterfaceAlias"].as_str()?.to_owned()))
+                    }).collect();
+                }
+            }
+        }
+    }
+    std::collections::HashMap::new()
+}
+
 #[tauri::command]
 pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, String> {
+    let adapters = tokio::task::spawn_blocking(adapter_addresses).await.unwrap_or_default();
     let network_future = async {
     let mut network_tasks = futures_util::stream::FuturesUnordered::new();
     for host in NETWORK_HOSTS {
@@ -269,8 +293,11 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
 
     Ok::<_, String>(dc_checks)
     };
-    let (network_checks, dc_checks) = tokio::join!(network_future, dc_future);
+    let (mut network_checks, dc_checks) = tokio::join!(network_future, dc_future);
     let dc_checks = dc_checks?;
+    for check in &mut network_checks {
+        check.adapter_name = check.local_address.as_ref().and_then(|ip| adapters.get(ip)).cloned();
+    }
     let network_successes = network_checks.iter().filter(|check| check.tls_http).count();
     let dc_successes = dc_checks.iter().filter(|check| check.reachable).count();
     Ok(DiagnosticsSnapshot {
