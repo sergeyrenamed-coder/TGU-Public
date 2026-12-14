@@ -62,3 +62,8 @@ The app icon is based on the approved TGU Android icon in [Figma](https://www.fi
 - Community health is supplemental to local proxy checks; the desktop client keeps probing routes locally and only uses community ranking when enough distinct reporters are available.
 - Anonymous community feedback is opt-in and disabled by default. When enabled, the client may submit proxy probe outcomes; it does not submit Telegram messages, account credentials, or phone numbers.
 - The API base URL is supplied to CI through the `TGU_COMMUNITY_API_BASE_URL` repository variable.
+
+
+## Experimental Windows VPN Provider
+
+A separate Windows UWP VPN-provider proof of concept is under desktop/windows-vpn-provider. It is not part of Stable. The current POC exposes a Windows VPN profile and a TGU URI control, but routes only the test subnet 198.18.0.0/15; it intentionally does not route ordinary Internet traffic or claim to be a working DPI bypass. See docs/WINDOWS_VPN_PROVIDER_POC.md before building or installing it.

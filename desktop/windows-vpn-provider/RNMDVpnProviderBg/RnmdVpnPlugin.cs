@@ -2,6 +2,7 @@ using System.Collections.Generic;
 using Windows.Networking;
 using Windows.Networking.Sockets;
 using Windows.Networking.Vpn;
+using System.Runtime.InteropServices.WindowsRuntime;
 
 namespace RNMDVpnProviderBg
 {

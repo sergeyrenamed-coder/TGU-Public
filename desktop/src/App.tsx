@@ -13,6 +13,7 @@ type PacketSnapshot = { attempts:number; skipped:number; setup_errors:number; ma
 type HybridSnapshot = { name:string; trials:{mode:string; started:number; handshake:number; alert:number; other:number; empty:number}[] };
 type LabStatus = { hybrid:HybridSnapshot[]; packet:PacketSnapshot; scope:string; groups:GroupSnapshot[]; system_pac: boolean; pac_message: string; active: boolean; mode: number; pac_url: string; proxy_address: string; accepted: number; connected: number; split: number; writes: number; errors: number; message: string; pac_requests: number; denied: number; bytes_up: number; bytes_down: number; responses: number; no_response: number; clean_eof: number; recent: string[] };
 type DpiProbe = { platform: string; status: string; windivert_dll_found: boolean; windivert_driver_found: boolean; driver_opened: boolean; resource_directory: string; win32_error: number | null; message: string };
+type WindowsVpnStatus = { sink_running:boolean; packets:number; bytes:number; endpoint:string };
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
 type RnmdOrder = { id: string; product_code: string; status: string; currency: string; amount_minor: number; created_at: string };
 type RnmdAccount = { user_id: string; display_name: string; telegram_username: string | null; avatar_url: string | null; devices: RnmdDevice[]; orders: RnmdOrder[]; has_tgu_plus: boolean };
@@ -95,6 +96,9 @@ function App() {
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [dpiProbe, setDpiProbe] = useState<DpiProbe | null>(null);
   const [dpiBusy, setDpiBusy] = useState(false);
+  const [windowsVpnStatus, setWindowsVpnStatus] = useState<WindowsVpnStatus | null>(null);
+  const [windowsVpnBusy, setWindowsVpnBusy] = useState(false);
+  const [windowsVpnMessage, setWindowsVpnMessage] = useState("");
   const [lab, setLab] = useState<LabStatus | null>(null);
   const [strategy, setStrategy] = useState(128);
   const [microScope,setMicroScope] = useState("youtube");
@@ -137,6 +141,25 @@ function App() {
     void poll();
     const timer = window.setInterval(() => void poll(), 1500);
     return () => { live = false; window.clearInterval(timer); };
+  }, [section]);
+  async function refreshWindowsVpnStatus() { try { setWindowsVpnStatus(await invoke<WindowsVpnStatus>("windows_vpn_status")); } catch {} }
+  async function connectWindowsVpn() {
+    setWindowsVpnBusy(true); setWindowsVpnMessage("");
+    try { setWindowsVpnStatus(await invoke<WindowsVpnStatus>("windows_vpn_connect")); setWindowsVpnMessage("Команда подключения передана RNMD VPN Provider. Проверь статус в настройках Windows."); }
+    catch (error) { setWindowsVpnMessage(String(error)); }
+    finally { setWindowsVpnBusy(false); }
+  }
+  async function disconnectWindowsVpn() {
+    setWindowsVpnBusy(true); setWindowsVpnMessage("");
+    try { setWindowsVpnMessage(await invoke<string>("windows_vpn_disconnect")); }
+    catch (error) { setWindowsVpnMessage(String(error)); }
+    finally { setWindowsVpnBusy(false); }
+  }
+  useEffect(() => {
+    if (section !== "dpi") return;
+    void refreshWindowsVpnStatus();
+    const timer = window.setInterval(() => void refreshWindowsVpnStatus(), 1500);
+    return () => window.clearInterval(timer);
   }, [section]);
   async function toggleLab() {
     setLabBusy(true); setLabError(null);
@@ -407,7 +430,15 @@ function App() {
             <button className="direct-apply" disabled={!status.engine_ready} onClick={() => void applyProxyToTelegram()}><ExternalLink size={16}/><span>Применить в Telegram</span><ChevronRight size={16}/></button>
           </section>
         </> : section === "dpi" ? <>
-          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Этап 3 — сравнение локального Rust-прокси и эталонного пакетного движка.</p></div></div>
+          <div className="page-heading"><div><div className="eyebrow">RNMD / WINDOWS DPI LAB · TGU+</div><h1>DPI Lab</h1><p>Экспериментальная системная VPN-интеграция и DPI-движки.</p></div></div>
+          <section className="panel settings-panel">
+            <div className="panel-heading"><div><h3>RNMD VPN Provider · Windows</h3><p>Системный VPN-профиль, управление из TGU</p></div><span className="state-pill">POC</span></div>
+            <p>Без удалённого VPN-сервера. На этом этапе через интерфейс Windows маршрутизируется только тестовая подсеть 198.18.0.0/15; обычный интернет не затрагивается. Тестовые пакеты принимаются локальным счётчиком и не пересылаются дальше.</p>
+            <div className="panel-heading"><div><h3>Управление подключением</h3><p>Требуется установленный RNMD VPN Provider MSIX</p></div><div style={{display:"flex",gap:8,flexWrap:"wrap"}}><button type="button" className="button primary" disabled={windowsVpnBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void connectWindowsVpn()}>{windowsVpnBusy ? "…" : "Подключить"}</button><button type="button" className="button secondary" disabled={windowsVpnBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void disconnectWindowsVpn()}>Отключить</button></div></div>
+            {windowsVpnStatus && <dl className="direct-details"><div><dt>Локальный UDP-приёмник</dt><dd>{windowsVpnStatus.sink_running ? "Активен" : "Не запущен"}</dd></div><div><dt>Endpoint</dt><dd>{windowsVpnStatus.endpoint}</dd></div><div><dt>Получено пакетов</dt><dd>{windowsVpnStatus.packets}</dd></div><div><dt>Получено данных</dt><dd>{formatBytes(windowsVpnStatus.bytes)}</dd></div></dl>}
+            {windowsVpnMessage && <p role="status">{windowsVpnMessage}</p>}
+            <p>Это только проверка системного VPN-канала и передачи тестовых IP-пакетов. YouTube и Discord пока не маршрутизируются через этот POC.</p>
+          </section>
           <section className="direct-card">
             <div className="direct-heading"><div className="status-main"><div className={dpiProbe?.driver_opened ? "direct-symbol on" : "direct-symbol"}><Activity size={27}/></div><div><h2>{dpiProbe?.driver_opened ? "Драйвер доступен" : "Проверка драйвера"}</h2><p>Windows x64 · WinDivert</p></div></div>
             <button type="button" className="button primary" disabled={dpiBusy || !rnmdAccount?.has_tgu_plus} onClick={() => void runDpiProbe()}>{dpiBusy ? "Проверка…" : "Проверить"}</button></div>

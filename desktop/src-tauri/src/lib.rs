@@ -13,6 +13,7 @@ mod dpi_lab;
 mod double_split;
 mod dpi_reference;
 mod system_pac;
+mod windows_vpn;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -49,7 +50,10 @@ pub fn run() {
             dpi_reference::dpi_reference_status,
             dpi_reference::dpi_reference_start,
             dpi_reference::dpi_reference_stop,
-            dpi_reference::dpi_reference_check
+            dpi_reference::dpi_reference_check,
+            windows_vpn::windows_vpn_connect,
+            windows_vpn::windows_vpn_disconnect,
+            windows_vpn::windows_vpn_status
         ])
         .run(tauri::generate_context!())
         .expect("error while running TGU Desktop");
