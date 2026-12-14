@@ -6,7 +6,7 @@ use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
     io::Write,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{Arc, OnceLock},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -343,9 +343,15 @@ fn is_public_ip(ip: IpAddr) -> bool {
                 || (a == 198 && b == 51 && c == 100) || (a == 203 && b == 0 && c == 113) || a >= 224)
         }
         IpAddr::V6(ip) => {
-            let first = ip.segments()[0];
+            let octets = ip.octets();
+            if octets[..10] == [0u8; 10] && octets[10] == 0xff && octets[11] == 0xff {
+                return is_public_ip(IpAddr::V4(Ipv4Addr::new(octets[12], octets[13], octets[14], octets[15])));
+            }
+            let segments = ip.segments();
+            let first = segments[0];
             !(ip.is_loopback() || ip.is_unspecified() || ip.is_multicast() || ip.is_unicast_link_local()
-                || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfec0)
+                || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfec0
+                || (segments[0] == 0x2001 && segments[1] == 0x0db8))
         }
     }
 }
@@ -390,16 +396,25 @@ fn tls_connector() -> TlsConnector {
     }).clone();
     TlsConnector::from(config)
 }
-async fn probe_icmp(host: &str) -> MonitorStage {
+async fn probe_icmp(host: &str, port: u16) -> MonitorStage {
+    let dns = match timeout(DNS_TIMEOUT, lookup_host((host, port))).await {
+        Ok(Ok(addresses)) => addresses.collect::<Vec<_>>(),
+        Ok(Err(error)) => return MonitorStage::skipped(format!("ICMP skipped because DNS lookup failed: {error}")),
+        Err(_) => return MonitorStage::skipped("ICMP skipped because DNS lookup timed out."),
+    };
+    let Some(destination) = choose_public_address(dns) else {
+        return MonitorStage::skipped("ICMP skipped: no public destination address was resolved.");
+    };
+    let ping_target = destination.ip().to_string();
     let started = Instant::now();
     #[cfg(windows)]
     let mut command = Command::new("ping.exe");
     #[cfg(not(windows))]
     let mut command = Command::new("ping");
     #[cfg(windows)]
-    command.args(["-n", "1", "-w", "1000", host]);
+    command.args(["-n", "1", "-w", "1000", &ping_target]);
     #[cfg(not(windows))]
-    command.args(["-c", "1", "-W", "1", host]);
+    command.args(["-c", "1", "-W", "1", &ping_target]);
     command.kill_on_drop(true);
     match timeout(ICMP_TIMEOUT + Duration::from_millis(250), command.output()).await {
         Ok(Ok(output)) if output.status.success() => MonitorStage::ok(started.elapsed().as_millis() as u64, "Получен ICMP Echo Reply."),
@@ -570,7 +585,7 @@ fn failed_pipeline_after_dns(dns: MonitorStage, tcp: MonitorStage, proxy_connect
 async fn probe_target(target: MonitorTarget, mode: MonitorMode, profile: Option<crate::profiles::ProxyProfile>) -> MonitorResult {
     let (icmp, pipeline) = match mode {
         MonitorMode::Direct => {
-            let (icmp, pipeline) = tokio::join!(probe_icmp(&target.host), probe_pipeline(&target, mode, profile.as_ref()));
+            let (icmp, pipeline) = tokio::join!(probe_icmp(&target.host, target.port), probe_pipeline(&target, mode, profile.as_ref()));
             (icmp, pipeline)
         }
         MonitorMode::Socks5 => (
