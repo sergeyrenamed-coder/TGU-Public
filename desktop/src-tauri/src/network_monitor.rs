@@ -35,7 +35,7 @@ pub struct NetworkMonitorState {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct HistoryPoint { timestamp: u64, telegram: usize, youtube: usize, discord: usize, control: usize, dc: usize }
+pub struct HistoryPoint { mode: String, timestamp: u64, telegram: usize, youtube: usize, discord: usize, control: usize, dc: usize }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkMonitorView {
@@ -144,12 +144,12 @@ pub fn network_monitor_start(
             match diagnostics::diagnostics_run(task_app.clone()).await {
                 Ok(snapshot) => {
                     let mut record = serde_json::to_value(&snapshot).unwrap_or_default();
-                    record["monitor_version"] = serde_json::json!("0.2");
-                    record["dpi_mode"] = serde_json::json!(mode);
+                    record["monitor_version"] = serde_json::json!("0.3");
+                    record["dpi_mode"] = serde_json::json!(&mode);
                     match append_snapshot(&path, &record) {
                         Ok(()) => {
                             shared.cycles.fetch_add(1, Ordering::SeqCst);
-                            let mut point = HistoryPoint { timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
+                            let mut point = HistoryPoint { mode: mode.clone(), timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
                             for check in snapshot.network_checks.iter().filter(|c| c.tls_http) {
                                 let h = &check.host;
                                 if h.contains("telegram") || h == "t.me" { point.telegram += 1; }
