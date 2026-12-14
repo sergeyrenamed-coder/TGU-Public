@@ -662,7 +662,7 @@ function App() {
     try {
       const snapshot = await invoke<NetworkMonitorSnapshot>("network_monitor_status");
       setMonitorSnapshot(snapshot);
-      setMonitorMode(snapshot.mode);
+      if (snapshot.running) setMonitorMode(snapshot.mode);
       if (snapshot.proxy_profile_id) setMonitorProxyProfileId(snapshot.proxy_profile_id);
       else if (!monitorProxyProfileId) {
         const socks = profiles.profiles.filter(profile => profile.protocol.toLowerCase().includes("socks"));
@@ -887,7 +887,11 @@ function App() {
   const title = nav.find(item => item.id === section)?.label ??
     (section === "settings" ? "Настройки" : section === "account" ? "RNMD ID" : "О программе");
   const socksProfiles = useMemo(() => profiles.profiles.filter(profile => profile.protocol.toLowerCase().includes("socks")), [profiles]);
-  const monitorResultMap = useMemo(() => new Map((monitorSnapshot?.results ?? []).map(result => [result.target_id, result])), [monitorSnapshot]);
+  const monitorResultMap = useMemo(() => {
+    const map = new Map<string, MonitorResult>();
+    for (const result of monitorSnapshot?.results ?? []) map.set(result.target_id, result);
+    return map;
+  }, [monitorSnapshot]);
   const filteredProxies = useMemo(() => {
     if (!catalog) return [];
     const term = search.trim().toLowerCase();
@@ -1312,7 +1316,8 @@ function App() {
             {monitorLoading && !monitorSnapshot ? <div className="empty-state"><LoaderCircle size={20} className="spin"/><b>Загружаю список целей</b></div> :
               !monitorSnapshot?.targets.length ? <div className="empty-state"><b>Цели не найдены</b><span>Обнови список мониторинга.</span></div> :
               <div className="monitor-target-grid">{monitorSnapshot.targets.map(target => {
-                const result = monitorResultMap.get(target.id);
+                const storedResult = monitorResultMap.get(target.id);
+                const result = storedResult?.mode === monitorMode ? storedResult : undefined;
                 const state = result?.overall_status ?? "UNKNOWN";
                 const statusClass = state === "ONLINE" ? "online" : state === "DEGRADED" ? "degraded" : state === "UNKNOWN" ? "unknown" : "failed";
                 const stageValue = (stage?: MonitorStage) => !stage ? "—" : stage.elapsed_ms != null ? String(stage.elapsed_ms) + " мс" : stage.status === "skipped" || stage.status === "unsupported" ? "—" : stage.status.toUpperCase();
