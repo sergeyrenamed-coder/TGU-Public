@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::task::JoinHandle;
+use tauri::async_runtime::JoinHandle;
 
 const INTERVAL_SECONDS: u64 = 10;
 const MAX_EXPORT_BYTES: u64 = 10 * 1024 * 1024;
@@ -117,7 +117,7 @@ pub fn network_monitor_start(
     let generation = state.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let shared = state.shared.clone();
     let task_app = app.clone();
-    let task = tokio::spawn(async move {
+    let task = tauri::async_runtime::spawn(async move {
         loop {
             if !shared.running.load(Ordering::SeqCst)
                 || shared.generation.load(Ordering::SeqCst) != generation
