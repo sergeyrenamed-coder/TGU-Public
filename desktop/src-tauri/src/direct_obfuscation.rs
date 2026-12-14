@@ -19,6 +19,9 @@ pub(crate) fn handshake_records(payload: &[u8], name_start: usize, name_len: usi
 #[derive(Default, Serialize)]
 pub(crate) struct Transport {
     pub session: u64,
+    pub control: bool,
+    #[serde(skip)]
+    pub probes: std::sync::Arc<diagnostics::ProbeRegistry>,
     pub active: bool,
     pub system_pac: bool,
     pub connected: u64,
@@ -26,6 +29,12 @@ pub(crate) struct Transport {
     pub responses: u64,
     pub message: String,
     pub pac_message: String,
+}
+
+impl Transport {
+    pub(crate) fn mode(&self) -> &'static str {
+        if self.control { "control" } else { "rnmd" }
+    }
 }
 
 #[derive(Serialize)]
@@ -74,10 +83,12 @@ pub async fn direct_engine_baseline(app: AppHandle) -> Result<DirectStatus, Stri
 }
 
 #[tauri::command]
-pub async fn direct_engine_start(app: AppHandle, system_pac: Option<bool>) -> Result<DirectStatus, String> {
+pub async fn direct_engine_start(
+    app: AppHandle, system_pac: Option<bool>, control: Option<bool>,
+) -> Result<DirectStatus, String> {
     let _mode = dpi_reference::MODE_LOCK.lock().await;
     require_idle(&app).await?;
-    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false)).await?;
+    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false), control.unwrap_or(false)).await?;
     Ok(direct_engine_status(app).await)
 }
 

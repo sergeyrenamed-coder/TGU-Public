@@ -1,5 +1,7 @@
 //! Explicit loopback CONNECT/PAC test transport. No transparent interception or MITM.
 use serde::Serialize;
+use crate::diagnostics::{ProbeRegistry, ProbeTrace};
+use std::time::Instant;
 use crate::double_split::{self,PacketStats};
 use std::{collections::VecDeque, io, sync::{Arc, Mutex as StdMutex, atomic::{AtomicU64, Ordering}}, time::Duration};
 use tauri::{AppHandle, Manager};
@@ -188,6 +190,7 @@ impl GroupCounters {
 }
 #[derive(Default)]
 struct Counters {
+    probes: Arc<ProbeRegistry>,
     groups:[GroupCounters;4],
     packet:Arc<PacketStats>,
     hybrid:[HybridGroup;4],
@@ -217,19 +220,22 @@ pub struct LabStatus {
     pac_requests: u64, denied: u64, bytes_up: u64, bytes_down: u64,
     responses: u64, no_response: u64, clean_eof: u64, recent: Vec<String>,
 }
-pub(crate) const RNMD_MODE: u16 = 300;
+const RNMD_MODE: u16 = 300;
+const RNMD_CONTROL: u16 = 301;
 struct Runtime { session: u64, job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, scope: Scope, system_pac: bool, pac_note: crate::system_pac::Note }
 #[derive(Default)]
 pub struct LabState(Mutex<Option<Runtime>>);
 impl LabState {
     pub(crate) async fn rnmd_status(&self) -> crate::direct_obfuscation::Transport {
         let state = self.0.lock().await;
-        let Some(runtime) = state.as_ref().filter(|r| r.mode == RNMD_MODE) else {
+        let Some(runtime) = state.as_ref().filter(|r| matches!(r.mode, RNMD_MODE | RNMD_CONTROL)) else {
             return Default::default();
         };
         let status = snapshot(Some(runtime));
         crate::direct_obfuscation::Transport {
             session: runtime.session,
+            control: runtime.mode == RNMD_CONTROL,
+            probes: runtime.stats.probes.clone(),
             active: status.active,
             system_pac: status.system_pac,
             connected: status.connected,
@@ -335,24 +341,25 @@ fn stage(label: &str, e: io::Error) -> io::Error {
     io::Error::new(e.kind(),format!("{label}: {e}; kind={:?}; win32={:?}",e.kind(),e.raw_os_error()))
 }
 
-async fn write_up(dst: &mut TcpStream, bytes: &[u8], stats: &Counters) -> io::Result<()> {
+async fn write_up(dst: &mut TcpStream, bytes: &[u8], stats: &Counters, trace: &ProbeTrace) -> io::Result<()> {
     dst.write_all(bytes).await.map_err(|e|stage("upstream write",e))?;
+    trace.update(|p| p.bytes_up += bytes.len() as u64);
     stats.bytes_up.fetch_add(bytes.len() as u64,Ordering::Relaxed);
     Ok(())
 }
 
-async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters, label: &str, g:&GroupCounters) -> std::io::Result<Option<double_split::Guard>> {
+async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: Mode, stats: &Counters, label: &str, g:&GroupCounters, trace: &ProbeTrace) -> std::io::Result<Option<double_split::Guard>> {
     if m == Mode::Direct {
         g.applied(m,false);
         stats.event(format!("{label}: applied=Direct (unchanged stream)"));
         return Ok(None);
     }
     let first = src.read_u8().await.map_err(|e|stage("client first byte",e))?;
-    if first != 22 { stats.event(format!("{label}: applied=unchanged (non-TLS first byte)")); write_up(dst,&[first],stats).await?; g.applied(m,false); return Ok(None); }
+    if first != 22 { stats.event(format!("{label}: applied=unchanged (non-TLS first byte)")); write_up(dst,&[first],stats,trace).await?; g.applied(m,false); return Ok(None); }
     let mut header = [first,0,0,0,0];
     src.read_exact(&mut header[1..]).await.map_err(|e|stage("client TLS header",e))?;
     let len = u16::from_be_bytes([header[3],header[4]]) as usize;
-    if header[1] != 3 || !(2..=16384).contains(&len) { stats.event(format!("{label}: applied=unchanged (unrecognized TLS header)")); write_up(dst,&header,stats).await?; g.applied(m,false); return Ok(None); }
+    if header[1] != 3 || !(2..=16384).contains(&len) { stats.event(format!("{label}: applied=unchanged (unrecognized TLS header)")); write_up(dst,&header,stats,trace).await?; g.applied(m,false); return Ok(None); }
     let mut b = header.to_vec();
     b.resize(5+len,0);
     src.read_exact(&mut b[5..]).await.map_err(|e|stage("client TLS record",e))?;
@@ -377,7 +384,7 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
         // Let the packet backend control TCP segmentation rather than depending on
         // small socket writes. Concatenation leaves the TLS record stream intact.
         let wire=parts.concat();
-        write_up(dst,&wire,stats).await?;
+        write_up(dst,&wire,stats,trace).await?;
         if modified {stats.writes.fetch_add(1,Ordering::Relaxed);}
     }else{
         for (i,p) in parts.iter().enumerate() {
@@ -385,17 +392,18 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
             if i > 0 && m == Mode::Rnmd {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            write_up(dst,p,stats).await?;
+            write_up(dst,p,stats,trace).await?;
             if modified {stats.writes.fetch_add(1,Ordering::Relaxed);}
         }
     }
+    trace.update(|p| p.modified = modified);
     if modified { stats.split.fetch_add(1,Ordering::Relaxed); }
     g.applied(m,modified||guard.is_some());
     stats.event(format!("{label}: applied={applied}; TLS parts={}; socket writes={}; packet attached={}",parts.len(),if guard.is_some(){1}else{parts.len()},guard.is_some()));
     Ok(guard)
 }
 // Count bytes as they actually flow; copy_bidirectional only reports totals on success.
-async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool,g:&GroupCounters,mut guard:Option<double_split::Guard>,trial:Option<&TrialCounters>) -> io::Result<()>
+async fn relay<R,W>(mut src:R,mut dst:W,down:bool,stats:&Counters,label:&str,seen:&std::sync::atomic::AtomicBool,g:&GroupCounters,mut guard:Option<double_split::Guard>,trial:Option<&TrialCounters>,trace:&ProbeTrace) -> io::Result<()>
 where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
     let mut buf=[0u8;16384];
     loop {
@@ -405,6 +413,9 @@ where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
         if n==0 {
             dst.shutdown().await.map_err(|e|stage(if down {"client shutdown"} else {"upstream shutdown"},e))?;
             return Ok(());
+        }
+        if down {
+            trace.update(|p| p.received(n));
         }
         if down && !seen.swap(true,Ordering::Relaxed) {
             drop(guard.take());
@@ -418,24 +429,27 @@ where R:tokio::io::AsyncRead+Unpin,W:tokio::io::AsyncWrite+Unpin {
             stats.event(format!("{label}: first server response {kind}, {n} B"));
         }
         dst.write_all(&buf[..n]).await.map_err(|e|stage(if down {"client write"} else {"upstream write"},e))?;
+        if !down {
+            trace.update(|p| p.bytes_up += n as u64);
+        }
         (if down {&stats.bytes_down} else {&stats.bytes_up}).fetch_add(n as u64,Ordering::Relaxed);
     }
 }
 
-async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<Counters>) -> std::io::Result<()> {
+async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<Counters>, rnmd: bool) -> std::io::Result<()> {
     let head = timeout(Duration::from_secs(8),read_head(&mut client)).await.map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"proxy header timeout"))?.map_err(|e|stage("proxy header",e))?;
     let mut fields = head.lines().next().unwrap_or("").split_whitespace();
     let method = fields.next().unwrap_or("");
     let target = fields.next().unwrap_or("");
     if method == "GET" && (target == "/proxy.pac" || target.starts_with("/proxy.pac?rnmd=")) {
         stats.pac_requests.fetch_add(1,Ordering::Relaxed);
-        let body = if selected == Mode::Rnmd {
+        let body = if rnmd {
             rnmd_pac()
         } else if target == "/proxy.pac" { pac() } else { system_pac() };
         let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
         return client.write_all(reply.as_bytes()).await;
     }
-    let Some(host) = (if method == "CONNECT" { authority(target).filter(|h| selected != Mode::Rnmd || allowed(h)) } else { None }) else {
+    let Some(host) = (if method == "CONNECT" { authority(target).filter(|h| !rnmd || allowed(h)) } else { None }) else {
         stats.denied.fetch_add(1,Ordering::Relaxed);
         client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         return Ok(());
@@ -450,10 +464,22 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     let m=trial_idx.map_or(requested,|i|HYBRID_MODES[i]);
     let trial=trial_idx.map(|i|&stats.hybrid[idx].trials[i]);
     stats.event(format!("{label}: CONNECT selected={}, scope={}, planned={}",mode_label(selected),scope.id(),mode_label(m)));
+    // Only the monitor registers a trace. Ordinary application sockets never do.
+    let trace = stats.probes.take(client.peer_addr()?);
+    let started = Instant::now();
+    trace.update(|p| p.stage = "dns");
     let upstream = timeout(Duration::from_secs(12), async {
-        let addresses = tokio::net::lookup_host((host.as_str(),443)).await?;
+        let addresses = tokio::net::lookup_host((host.as_str(),443)).await;
+        trace.update(|p| p.dns_ms = Some(started.elapsed().as_millis() as u64));
+        let addresses = addresses?;
+        let tcp_start = Instant::now();
+        trace.update(|p| {
+            p.stage = "tcp";
+            p.tcp_start = Some(tcp_start);
+        });
         let mut last = std::io::Error::new(std::io::ErrorKind::NotConnected,"No public upstream");
         for addr in addresses.filter(|a|public_ip(a.ip())).take(8) {
+            trace.update(|p| p.attempts.push(addr.ip().to_string()));
             match timeout(Duration::from_secs(3),TcpStream::connect(addr)).await {
                 Ok(Ok(stream)) => return Ok(stream),
                 Ok(Err(e)) => last=e,
@@ -462,15 +488,22 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
         }
         Err(last)
     }).await;
+    trace.update(|p| p.finish_tcp());
     let mut upstream = match upstream {
         Ok(Ok(s)) => s,
         result => {
             let error=match result {Ok(Err(e))=>stage("DNS/TCP connect",e),_=>io::Error::new(io::ErrorKind::TimedOut,"DNS/TCP connect timeout")};
+            trace.update(|p| p.error = Some(error.to_string()));
             stats.event(format!("{label}: {error}"));
             client.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
             return Err(error);
         }
     };
+    trace.update(|p| {
+        p.stage = "connected";
+        p.remote_address = upstream.peer_addr().ok().map(|a| a.ip().to_string());
+        p.local_address = upstream.local_addr().ok().map(|a| a.ip().to_string());
+    });
     upstream.set_nodelay(true)?;
     client.set_nodelay(true)?;
     stats.connected.fetch_add(1,Ordering::Relaxed);
@@ -479,9 +512,10 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     let family=upstream.peer_addr().map(|a|if a.is_ipv4() {"IPv4"} else {"IPv6"}).unwrap_or("?");
     stats.event(format!("{label}: TCP connected ({family})"));
     let seen=std::sync::atomic::AtomicBool::new(false);
+    trace.update(|p| p.connected_at = Some(Instant::now()));
     let mut trial_started=false;
     let result=async {
-        let guard=timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats,&label,g)).await
+        let guard=timeout(Duration::from_secs(15),first_record(&mut client,&mut upstream,&host,m,&stats,&label,g,&trace)).await
             .map_err(|_|io::Error::new(io::ErrorKind::TimedOut,"initial TLS timeout"))??;
         if let Some(i)=trial_idx{
             // A packet profile is only eligible for learning when its handle
@@ -490,9 +524,15 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
         }
         let (cr,cw)=client.split();
         let (ur,uw)=upstream.split();
-        tokio::try_join!(relay(cr,uw,false,&stats,&label,&seen,g,None,None),relay(ur,cw,true,&stats,&label,&seen,g,guard,if trial_started{trial}else{None}))?;
+        tokio::try_join!(
+            relay(cr,uw,false,&stats,&label,&seen,g,None,None,&trace),
+            relay(ur,cw,true,&stats,&label,&seen,g,guard,if trial_started{trial}else{None},&trace)
+        )?;
         Ok::<(),io::Error>(())
     }.await;
+    if let Err(error) = &result {
+        trace.update(|p| p.error = Some(error.to_string()));
+    }
     if !seen.load(Ordering::Relaxed) {
         stats.no_response.fetch_add(1,Ordering::Relaxed);g.no_response.fetch_add(1,Ordering::Relaxed);
         if trial_started {if let Some(t)=trial{t.empty.fetch_add(1,Ordering::Relaxed);}}
@@ -531,8 +571,13 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
 }
 
 // Both entry points hold MODE_LOCK so a start cannot race logout or another engine.
-pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool) -> Result<(), String> {
-    start_transport(app, RNMD_MODE, Mode::Rnmd, Scope::All, system_pac).await?;
+pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool, control: bool) -> Result<(), String> {
+    let (strategy, mode) = if control {
+        (RNMD_CONTROL, Mode::Direct)
+    } else {
+        (RNMD_MODE, Mode::Rnmd)
+    };
+    start_transport(app, strategy, mode, Scope::All, system_pac).await?;
     Ok(())
 }
 
@@ -553,7 +598,12 @@ async fn start_transport(
         Some(crate::system_pac::Guard::enable(&app,pac_note.clone())?)
     }else{None};
     let stats = Arc::new(Counters::default());
-    stats.reason(if m == Mode::Rnmd { "RNMD Direct запущен." } else { "Локальный тестовый прокси запущен." });
+    let rnmd = matches!(strategy, RNMD_MODE | RNMD_CONTROL);
+    stats.reason(match strategy {
+        RNMD_CONTROL => "Контрольный прокси запущен. TLS передаётся без изменений.",
+        RNMD_MODE => "RNMD Direct запущен.",
+        _ => "Локальный тестовый прокси запущен.",
+    });
     let task_stats=stats.clone();
     let task_app=app.clone();
     let job=tokio::spawn(async move {
@@ -584,7 +634,7 @@ async fn start_transport(
                         if sessions.len()>=MAX_SESSIONS { drop(socket); continue; }
                         let s=task_stats.clone();
                         sessions.spawn(async move {
-                            if let Err(e)=handle(socket,m,scope,s.clone()).await { s.errors.fetch_add(1,Ordering::Relaxed); s.event(format!("Connection error: {e}")); }
+                            if let Err(e)=handle(socket,m,scope,s.clone(),rnmd).await { s.errors.fetch_add(1,Ordering::Relaxed); s.event(format!("Connection error: {e}")); }
                         });
                     }
                     Err(_) => { task_stats.reason("Ошибка локального слушателя."); break; }
@@ -634,6 +684,15 @@ mod tests {
 
     #[tokio::test]
     async fn rnmd_local_tls_round_trip() {
+        local_tls_round_trip(Mode::Rnmd).await;
+    }
+
+    #[tokio::test]
+    async fn control_https_through_local_connect() {
+        local_tls_round_trip(Mode::Direct).await;
+    }
+
+    async fn local_tls_round_trip(mode: Mode) {
         use tokio_rustls::{TlsAcceptor, TlsConnector, rustls::{
             ClientConfig, RootCertStore, ServerConfig, crypto::ring,
             pki_types::{PrivatePkcs8KeyDer, ServerName},
@@ -655,6 +714,7 @@ mod tests {
             let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let stats = Counters::default();
+            let probe = ProbeTrace::new();
             let test = async {
                 let serve = async {
                     let (socket, _) = origin.accept().await.unwrap();
@@ -668,14 +728,28 @@ mod tests {
                     tls.shutdown().await.unwrap();
                 };
                 let forward = async {
-                    let (mut incoming, _) = proxy.accept().await.unwrap();
+                    let (mut incoming, address) = proxy.accept().await.unwrap();
+                    let head = read_head(&mut incoming).await.unwrap();
+                    assert!(head.starts_with(&format!("CONNECT {host}:443 ")));
+                    let trace = stats.probes.take(address);
                     let mut outgoing = TcpStream::connect(origin.local_addr().unwrap()).await.unwrap();
-                    first_record(&mut incoming, &mut outgoing, host, Mode::Rnmd,
-                        &stats, "test", &stats.groups[group_index(host)]).await.unwrap();
-                    let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                    incoming.write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n").await.unwrap();
+                    let group = &stats.groups[group_index(host)];
+                    trace.update(|p| p.connected_at = Some(Instant::now()));
+                    first_record(&mut incoming, &mut outgoing, host, mode,
+                        &stats, "test", group, &trace).await.unwrap();
+                    let (cr, cw) = incoming.split();
+                    let (ur, uw) = outgoing.split();
+                    let seen = std::sync::atomic::AtomicBool::new(false);
+                    let _ = tokio::try_join!(
+                        relay(cr, uw, false, &stats, "test", &seen, group, None, None, &trace),
+                        relay(ur, cw, true, &stats, "test", &seen, group, None, None, &trace)
+                    );
                 };
                 let request = async {
-                    let socket = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
+                    let socket = crate::diagnostics::connect_tunnel(
+                        host, proxy.local_addr().unwrap().port(), &stats.probes, &probe,
+                    ).await.unwrap();
                     let name = ServerName::try_from(host).unwrap();
                     let mut tls = TlsConnector::from(Arc::new(client)).connect(name, socket).await.unwrap();
                     tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
@@ -687,8 +761,38 @@ mod tests {
                 tokio::join!(serve, forward, request);
             };
             timeout(Duration::from_secs(5), test).await.unwrap();
-            assert_eq!(stats.split.load(Ordering::Relaxed), 1);
+            assert_eq!(stats.split.load(Ordering::Relaxed), u64::from(mode == Mode::Rnmd));
+            probe.update(|p| {
+                assert_eq!(p.modified, mode == Mode::Rnmd);
+                assert!(p.first_reply_ms.is_some());
+                assert!(p.bytes_up > 0 && p.bytes_down > 0);
+            });
         }
+    }
+
+    #[tokio::test]
+    async fn control_forwards_client_hello_byte_for_byte() {
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut client = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
+        let (mut incoming, _) = proxy.accept().await.unwrap();
+        let mut outgoing = TcpStream::connect(origin.local_addr().unwrap()).await.unwrap();
+        let (mut server, _) = origin.accept().await.unwrap();
+        let stats = Counters::default();
+        let group = &stats.groups[group_index("discord.com")];
+        let trace = ProbeTrace::new();
+        let input = hello("discord.com");
+        client.write_all(&input).await.unwrap();
+        client.shutdown().await.unwrap();
+        let seen = std::sync::atomic::AtomicBool::new(false);
+        first_record(&mut incoming, &mut outgoing, "discord.com", Mode::Direct,
+            &stats, "control", group, &trace).await.unwrap();
+        relay(incoming, outgoing, false, &stats, "control", &seen, group, None, None, &trace).await.unwrap();
+        let mut received = Vec::new();
+        server.read_to_end(&mut received).await.unwrap();
+        assert_eq!(input, received);
+        assert_eq!(stats.split.load(Ordering::Relaxed), 0);
+        trace.update(|p| assert_eq!(p.bytes_up, input.len() as u64));
     }
 
     #[test] fn micro_preserves_handshake() {

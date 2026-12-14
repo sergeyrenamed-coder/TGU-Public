@@ -1,4 +1,5 @@
 use serde::Serialize;
+use std::{collections::HashMap, sync::{Arc, Mutex}};
 use std::{net::SocketAddr, time::{Duration, Instant, SystemTime, UNIX_EPOCH}};
 use tauri::AppHandle;
 use tokio::{net::TcpStream, time::timeout};
@@ -6,8 +7,111 @@ use tokio::{net::TcpStream, time::timeout};
 const TCP_TIMEOUT: Duration = Duration::from_millis(1500);
 const DC_PARALLELISM: usize = 8;
 
+// Registered for a single loopback connection before sending CONNECT.
+// The key never leaves the process. A cancelled check drops its registration.
+#[derive(Default)]
+pub(crate) struct ProbeRegistry(Mutex<HashMap<SocketAddr, ProbeTrace>>);
+
+struct Registration<'a>(&'a ProbeRegistry, SocketAddr);
+
+impl Drop for Registration<'_> {
+    fn drop(&mut self) {
+        self.0.take(self.1);
+    }
+}
+
+impl ProbeRegistry {
+    fn register(&self, address: SocketAddr, trace: &ProbeTrace) -> Registration<'_> {
+        if let Ok(mut pending) = self.0.lock() {
+            pending.insert(address, trace.clone());
+        }
+        Registration(self, address)
+    }
+
+    pub(crate) fn take(&self, address: SocketAddr) -> ProbeTrace {
+        self.0.lock().ok().and_then(|mut pending| pending.remove(&address)).unwrap_or_default()
+    }
+}
+
+#[derive(Default, Clone)]
+pub(crate) struct ProbeTrace(Option<Arc<Mutex<ProxyDetails>>>);
+
+impl ProbeTrace {
+    pub(crate) fn new() -> Self {
+        Self(Some(Arc::new(Mutex::new(ProxyDetails::default()))))
+    }
+
+    pub(crate) fn update(&self, change: impl FnOnce(&mut ProxyDetails)) {
+        if let Some(data) = &self.0 {
+            if let Ok(mut details) = data.lock() {
+                change(&mut details);
+            }
+        }
+    }
+
+    fn attach(&self, check: &mut NetworkCheck) {
+        self.update(|details| {
+            details.finish_tcp();
+            check.dns_ms = details.dns_ms;
+            check.tcp_ms = details.tcp_ms;
+            check.remote_address = details.remote_address.clone();
+            check.local_address = details.local_address.clone();
+            if check.failed_stage.as_deref() == Some("connect") && matches!(details.stage, "dns" | "tcp") {
+                check.failed_stage = Some(details.stage.into());
+                if let Some(error) = &details.error {
+                    check.detail = error.clone();
+                }
+            }
+            check.proxy = Some(details.clone());
+        });
+    }
+}
+
+#[derive(Default, Debug, Clone, Serialize)]
+pub(crate) struct ProxyDetails {
+    pub stage: &'static str,
+    pub attempts: Vec<String>,
+    pub bytes_up: u64,
+    pub bytes_down: u64,
+    pub modified: bool,
+    pub first_reply_ms: Option<u64>,
+    pub error: Option<String>,
+    #[serde(skip)]
+    pub connected_at: Option<Instant>,
+    #[serde(skip)]
+    pub tcp_start: Option<Instant>,
+    #[serde(skip)]
+    pub dns_ms: Option<u64>,
+    #[serde(skip)]
+    pub tcp_ms: Option<u64>,
+    #[serde(skip)]
+    pub remote_address: Option<String>,
+    #[serde(skip)]
+    pub local_address: Option<String>,
+}
+
+impl ProxyDetails {
+    pub fn finish_tcp(&mut self) {
+        if let Some(started) = self.tcp_start.take() {
+            self.tcp_ms = Some(started.elapsed().as_millis() as u64);
+        }
+    }
+
+    pub fn received(&mut self, n: usize) {
+        if self.bytes_down == 0 {
+            self.first_reply_ms = self.connected_at.map(|t| t.elapsed().as_millis() as u64);
+        }
+        self.bytes_down += n as u64;
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkCheck {
+    pub connect_ms: Option<u64>,
+    pub tls_version: Option<String>,
+    pub cipher: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) proxy: Option<ProxyDetails>,
     pub host: String,
     pub dns_ms: Option<u64>,
     pub tcp_ms: Option<u64>,
@@ -48,6 +152,7 @@ pub struct DiagnosticsSnapshot {
     pub rnmd_checks: Vec<NetworkCheck>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rnmd_session: Option<u64>,
+    pub rnmd_mode: Option<&'static str>,
     pub dc_checks: Vec<DcPortCheck>,
     pub network_successes: usize,
     pub network_total: usize,
@@ -110,12 +215,15 @@ fn classify_io(error: &std::io::Error) -> &'static str {
     }
 }
 
-async fn connect_tunnel(host: &str, port: u16) -> std::io::Result<TcpStream> {
+pub(crate) async fn connect_tunnel(
+    host: &str, port: u16, registry: &ProbeRegistry, trace: &ProbeTrace,
+) -> std::io::Result<TcpStream> {
     use tokio::io::AsyncWriteExt;
     if !crate::dpi_lab::allowed(host) {
         return Err(std::io::ErrorKind::PermissionDenied.into());
     }
     let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let _registration = registry.register(stream.local_addr()?, trace);
     let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
     stream.write_all(request.as_bytes()).await?;
     let response = crate::dpi_lab::read_head(&mut stream).await?;
@@ -125,9 +233,17 @@ async fn connect_tunnel(host: &str, port: u16) -> std::io::Result<TcpStream> {
     Ok(stream)
 }
 
-async fn check_network_host(host: &'static str, via_rnmd: bool) -> NetworkCheck {
+async fn check_network_host(host: &'static str, probes: Option<&ProbeRegistry>) -> NetworkCheck {
+    let trace = if probes.is_some() { ProbeTrace::new() } else { ProbeTrace::default() };
+    let mut check = run_host_check(host, probes, &trace).await;
+    trace.attach(&mut check);
+    check
+}
+
+async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trace: &ProbeTrace) -> NetworkCheck {
     let started = Instant::now();
     let mut check = NetworkCheck {
+        connect_ms: None, proxy: None, tls_version: None, cipher: None,
         host: host.into(), dns_ms: None, tcp_ms: None, https_ms: None, tls_ms: None, http_ms: None, adapter_name: None,
         resolved_ips: vec![], remote_address: None, local_address: None,
         failed_stage: None, tcp_443: false, tls_http: false, http_status: None,
@@ -142,9 +258,9 @@ async fn check_network_host(host: &'static str, via_rnmd: bool) -> NetworkCheck 
             return check;
         }};
     }
-    let stream = if via_rnmd {
-        let tunnel = timeout(Duration::from_secs(3), connect_tunnel(host, crate::dpi_lab::PORT)).await;
-        check.tcp_ms = Some(started.elapsed().as_millis() as u64);
+    let stream = if let Some(registry) = probes {
+        let tunnel = timeout(Duration::from_secs(3), connect_tunnel(host, crate::dpi_lab::PORT, registry, trace)).await;
+        check.connect_ms = Some(started.elapsed().as_millis() as u64);
         match tunnel {
             Ok(Ok(stream)) => {
                 check.tcp_443 = true;
@@ -202,6 +318,9 @@ async fn check_network_host(host: &'static str, via_rnmd: bool) -> NetworkCheck 
         Ok(Err(e)) => fail!("tls", "tls_error", e.to_string()),
         Err(_) => fail!("tls", "timeout", "TLS handshake timed out".into()),
     };
+    let connection = tls.get_ref().1;
+    check.tls_version = connection.protocol_version().map(|version| format!("{version:?}"));
+    check.cipher = connection.negotiated_cipher_suite().map(|suite| format!("{:?}", suite.suite()));
     let http_start = Instant::now();
     let result = timeout(Duration::from_secs(3), async {
         tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: TGU-Desktop-Diagnostics/0.4\r\nConnection: close\r\n\r\n").as_bytes()).await?;
@@ -276,12 +395,12 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
     run_checks(None).await
 }
 
-pub(crate) async fn run_checks(rnmd_session: Option<u64>) -> Result<DiagnosticsSnapshot, String> {
+pub(crate) async fn run_checks(rnmd: Option<&crate::direct_obfuscation::Transport>) -> Result<DiagnosticsSnapshot, String> {
     let adapters = tokio::task::spawn_blocking(adapter_addresses).await.unwrap_or_default();
     let network_future = async {
     let mut network_tasks = futures_util::stream::FuturesUnordered::new();
     for host in NETWORK_HOSTS {
-        network_tasks.push(check_network_host(host, false));
+        network_tasks.push(check_network_host(host, None));
     }
     let mut network_checks = Vec::new();
     while let Some(result) = futures_util::StreamExt::next(&mut network_tasks).await {
@@ -292,11 +411,9 @@ pub(crate) async fn run_checks(rnmd_session: Option<u64>) -> Result<DiagnosticsS
     network_checks
     };
     let rnmd_future = async {
-        if rnmd_session.is_none() {
-            return Vec::new();
-        }
+        let Some(transport) = rnmd else { return Vec::new(); };
         let targets = NETWORK_HOSTS.iter().copied().filter(|h| crate::dpi_lab::allowed(h));
-        futures_util::future::join_all(targets.map(|host| check_network_host(host, true))).await
+        futures_util::future::join_all(targets.map(|host| check_network_host(host, Some(transport.probes.as_ref())))).await
     };
     let dc_future = async {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(DC_PARALLELISM));
@@ -327,9 +444,9 @@ pub(crate) async fn run_checks(rnmd_session: Option<u64>) -> Result<DiagnosticsS
 
     Ok::<_, String>(dc_checks)
     };
-    let (mut network_checks, dc_checks, rnmd_checks) = tokio::join!(network_future, dc_future, rnmd_future);
+    let (mut network_checks, dc_checks, mut rnmd_checks) = tokio::join!(network_future, dc_future, rnmd_future);
     let dc_checks = dc_checks?;
-    for check in &mut network_checks {
+    for check in network_checks.iter_mut().chain(rnmd_checks.iter_mut()) {
         check.adapter_name = check.local_address.as_ref().and_then(|ip| adapters.get(ip)).cloned();
     }
     let network_successes = network_checks.iter().filter(|check| check.tls_http).count();
@@ -342,7 +459,8 @@ pub(crate) async fn run_checks(rnmd_session: Option<u64>) -> Result<DiagnosticsS
         dc_successes,
         network_checks,
         rnmd_checks,
-        rnmd_session,
+        rnmd_session: rnmd.map(|t| t.session),
+        rnmd_mode: rnmd.map(|t| t.mode()),
         dc_checks,
     })
 }
@@ -357,7 +475,9 @@ mod tests {
         assert_eq!(targets, 9);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        assert!(connect_tunnel("example.com", port).await.is_err());
+        let registry = ProbeRegistry::default();
+        let trace = ProbeTrace::new();
+        assert!(connect_tunnel("example.com", port, &registry, &trace).await.is_err());
         for status in ["200 Connection Established", "502 Bad Gateway"] {
             let peer = async {
                 use tokio::io::AsyncWriteExt;
@@ -366,9 +486,27 @@ mod tests {
                 assert!(request.starts_with("CONNECT discord.com:443 HTTP/1.1\r\n"));
                 client.write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes()).await.unwrap();
             };
-            let (result, _) = tokio::join!(connect_tunnel("discord.com", port), peer);
+            let (result, _) = tokio::join!(connect_tunnel("discord.com", port, &registry, &trace), peer);
+            assert!(registry.0.lock().unwrap().is_empty());
             assert_eq!(result.is_ok(), status.starts_with("200"));
         }
+    }
+
+    #[test]
+    fn concurrent_probe_traces_are_isolated_and_cleaned_up() {
+        let registry = ProbeRegistry::default();
+        let first = ProbeTrace::new();
+        let second = ProbeTrace::new();
+        let a = "127.0.0.1:40001".parse().unwrap();
+        let b = "127.0.0.1:40002".parse().unwrap();
+        let registration = registry.register(a, &first);
+        let cancelled = registry.register(b, &second);
+        registry.take(a).update(|p| p.bytes_up = 20);
+        drop(cancelled);
+        drop(registration);
+        assert!(registry.0.lock().unwrap().is_empty());
+        first.update(|p| assert_eq!(p.bytes_up, 20));
+        second.update(|p| assert_eq!(p.bytes_up, 0));
     }
 
     #[test]

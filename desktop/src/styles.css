@@ -332,3 +332,22 @@ html,body,#root{width:100%;height:100%;min-width:0;min-height:0;margin:0;overflo
 .monitor-error{margin:14px 0;padding:4px 16px 0;border-color:#604040}
 .monitor-error .diagnostic-row{border:0}
 @media(max-width:900px){.monitor-actions{flex-wrap:wrap;justify-content:flex-end}}
+
+.probe-grid {
+  display: grid;
+  grid-template-columns: 1.15fr 1fr 1.15fr;
+  gap: 12px;
+  align-items: center;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+  font-variant-numeric: tabular-nums;
+}
+.probe-head { color: #aaa; padding: 0 0 10px; font-size: 12px; }
+.probe-row { border-top: 1px solid #303030; }
+.probe-row summary { padding: 12px 0; cursor: pointer; list-style: none; }
+.probe-row summary span:first-child::before { content: "＋ "; color: #aaa; }
+.probe-row[open] summary span:first-child::before { content: "− "; }
+.probe-row summary:hover { background: #191919; }
+.probe-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding-bottom: 12px; }
+.probe-details { background: #1b1b1b; padding: 12px; font-size: 12px; line-height: 1.7; color: #ccc; overflow-wrap: anywhere; border-radius: 6px; }
+.probe-details b { color: #fff; }

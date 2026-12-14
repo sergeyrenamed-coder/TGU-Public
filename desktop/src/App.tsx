@@ -42,6 +42,7 @@ type EngineStatus = {
   standby_scanning: boolean;
 };
 type DirectStatus = {
+  control: boolean;
   active: boolean;
   session: number;
   phase: string;
@@ -54,6 +55,24 @@ type DirectStatus = {
   pac_message: string;
 };
 type NetworkCheck = {
+  dns_ms: number | null;
+  tcp_ms: number | null;
+  connect_ms: number | null;
+  tls_ms: number | null;
+  http_ms: number | null;
+  tls_version: string | null;
+  cipher: string | null;
+  remote_address: string | null;
+  adapter_name: string | null;
+  proxy?: {
+    stage: string;
+    attempts: string[];
+    bytes_up: number;
+    bytes_down: number;
+    modified: boolean;
+    first_reply_ms: number | null;
+    error: string | null;
+  };
   failed_stage: string | null;
   host: string; tcp_443: boolean; tls_http: boolean; http_status: number | null;
   elapsed_ms: number; detail: string; outcome: string;
@@ -67,6 +86,7 @@ type DiagnosticsSnapshot = {
   network_checks: NetworkCheck[];
   rnmd_checks?: NetworkCheck[];
   rnmd_session?: number;
+  rnmd_mode?: "control" | "rnmd" | null;
   dc_checks: DcPortCheck[];
   network_successes: number;
   network_total: number;
@@ -124,32 +144,65 @@ function compareResult(check?: NetworkCheck) {
   return [check.failed_stage?.toUpperCase(), check.outcome].filter(Boolean).join(" · ");
 }
 
+function probeTime(ms: number | null) {
+  return ms == null ? "—" : ms + " мс";
+}
+
+function ConnectionDetails({ label, check }: {label: string; check: NetworkCheck}) {
+  const proxy = check.proxy;
+  return <div className="probe-details">
+    <b>{label}</b>
+    <div>{check.remote_address ?? "IP не определён"} · {check.adapter_name ?? "адаптер неизвестен"}</div>
+    <div>DNS {probeTime(check.dns_ms)} · TCP {probeTime(check.tcp_ms)}</div>
+    {proxy && <div>CONNECT целиком {probeTime(check.connect_ms)} · попыток TCP {proxy.attempts.length}</div>}
+    <div>TLS {probeTime(check.tls_ms)} · HTTP {probeTime(check.http_ms)}</div>
+    {check.tls_version && <div>{check.tls_version} · {check.cipher}</div>}
+    {proxy && proxy.stage && <>
+      <div>К серверу {proxy.bytes_up} Б · от сервера {proxy.bytes_down} Б</div>
+      <div>Первый ответ после CONNECT · {probeTime(proxy.first_reply_ms)}</div>
+      <div>Изменений ClientHello · {proxy.modified ? 1 : 0}</div>
+    </>}
+    <div>{check.detail}</div>
+    {proxy?.error && proxy.error !== check.detail && <div>{proxy.error}</div>}
+  </div>;
+}
+
 function RouteComparison({ snapshot }: { snapshot: DiagnosticsSnapshot }) {
   if (!snapshot.rnmd_checks?.length) return null;
+  const route = snapshot.rnmd_mode === "control" ? "Прокси без изменения TLS" : "RNMD";
+  const checks = snapshot.rnmd_checks;
+  const pairs = checks.map(check => ({
+    check, plain: snapshot.network_checks.find(item => item.host === check.host)
+  }));
+  const directReplies = pairs.filter(pair => pair.plain?.tls_http).length;
+  const proxyReplies = checks.filter(check => check.tls_http).length;
   return <section className="panel settings-panel">
     <div className="panel-heading">
-      <div><h3>YouTube и Discord</h3><p>Параллельные проверки HTTPS · {new Date(snapshot.generated_at_ms).toLocaleTimeString("ru-RU")}</p></div>
+      <div><h3>YouTube и Discord</h3><p>Ответы HTTPS · {new Date(snapshot.generated_at_ms).toLocaleTimeString("ru-RU")} · Нажми на домен для подробностей</p></div>
     </div>
-    <div style={{overflowX:"auto"}}>
-      <table style={{width:"100%",textAlign:"left",lineHeight:2,fontSize:13,whiteSpace:"nowrap"}}>
-        <thead><tr><th>Домен</th><th>Напрямую</th><th>RNMD</th></tr></thead>
-        <tbody>{snapshot.rnmd_checks.map(check => {
-          const plain = snapshot.network_checks.find(item => item.host === check.host);
-          return <tr key={check.host}>
-            <td>{check.host}</td>
-            <td title={plain?.detail}>{compareResult(plain)}</td>
-            <td title={check.detail}><strong>{compareResult(check)}</strong></td>
-          </tr>;
-        })}</tbody>
-      </table>
+    <div className="probe-grid probe-head">
+      <span>Домен</span><span>Напрямую · {directReplies}/{checks.length}</span>
+      <span>{route} · {proxyReplies}/{checks.length}</span>
     </div>
+    {pairs.map(({check, plain}) => <details className="probe-row" key={check.host}>
+      <summary className="probe-grid">
+        <span>{check.host}</span><span>{compareResult(plain)}</span><strong>{compareResult(check)}</strong>
+      </summary>
+      <div className="probe-pair">
+        {plain && <ConnectionDetails label="Напрямую" check={plain}/>}
+        <ConnectionDetails label={route} check={check}/>
+      </div>
+      {plain?.remote_address && check.remote_address && plain.remote_address !== check.remote_address &&
+        <p>Соединения попали на разные IP-адреса.</p>}
+    </details>)}
     <p>Код HTTP подтверждает ответ сервера. Видео и голосовую связь проверяй в приложениях.</p>
   </section>;
 }
 
 function App() {
   const [direct, setDirect] = useState<DirectStatus | null>(null);
-  const [routeWindows, setRouteWindows] = useState(true);
+  const [routeWindows, setRouteWindows] = useState(false);
+  const [control, setControl] = useState(true);
   const [directBusy, setDirectBusy] = useState(false);
   const [directError, setDirectError] = useState("");
   async function directCommand(command: "start" | "stop" | "baseline") {
@@ -157,7 +210,7 @@ function App() {
     setDirectError("");
     try {
       const status = await invoke<DirectStatus>("direct_engine_" + command,
-        command === "start" ? { systemPac: routeWindows } : undefined);
+        command === "start" ? { systemPac: routeWindows, control } : undefined);
       setDirect(status);
       if (command === "start" && status.active) {
         setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start"));
@@ -565,7 +618,7 @@ function App() {
           </section>
           <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || refBusy || reference?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
-            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}>{lab?.mode === 300 && <option value={300}>RNMD Direct</option>}<option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option><option value={200}>RNMD DoubleSplit · TLS 128 / TCP 64 B</option><option value={201}>RNMD TCP Only · неизменённый TLS</option><option value={202}>RNMD Hybrid Engine · авто-сравнение</option></select></label>
+            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}>{lab?.mode === 300 && <option value={300}>RNMD Direct</option>}{lab?.mode === 301 && <option value={301}>RNMD · контроль</option>}<option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option><option value={200}>RNMD DoubleSplit · TLS 128 / TCP 64 B</option><option value={201}>RNMD TCP Only · неизменённый TLS</option><option value={202}>RNMD Hybrid Engine · авто-сравнение</option></select></label>
             {[200,201,202].includes(lab?.active ? lab.mode : strategy) && <p>Эксперимент WinDivert: запусти TGU от имени администратора. Перехват только начальных данных собственных соединений прокси. Zapret не нужен.</p>}
             <label className="form-field"><span>Область TLS / Hybrid</span><select disabled={lab?.active || labBusy || strategy===0 || strategy===104} value={lab?.active ? lab.scope : microScope} onChange={e=>setMicroScope(e.target.value)}><option value="youtube">Весь YouTube (включая GoogleVideo)</option><option value="media">Только GoogleVideo</option><option value="discord">Только Discord</option><option value="all">YouTube + Discord</option><option value="legacy">Старый режим: GoogleVideo Micro, остальные Combined</option></select></label>
             <p>В новых областях остальные целевые домены идут без фрагментации. example.com всегда Direct. Режимы Direct и Combined не зависят от области Micro.</p>
@@ -616,7 +669,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.2</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.3</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
@@ -629,6 +682,16 @@ function App() {
               </button>
             </div>
             {!rnmdAccount?.has_tgu_plus && !direct?.active && <p>Для запуска войди в RNMD ID с активным TGU+.</p>}
+            <label className="form-field">
+              <span>Режим локального прокси</span>
+              <select disabled={directBusy || direct?.active}
+                value={(direct?.active ? direct.control : control) ? "control" : "rnmd"}
+                onChange={event => setControl(event.target.value === "control")}>
+                <option value="control">Контроль · HTTPS без изменения TLS</option>
+                <option value="rnmd">RNMD · обработка ClientHello из версии 0.2</option>
+              </select>
+            </label>
+            <p>Монитор сравнит прямое подключение и выбранный режим для девяти доменов каждые 10 секунд.</p>
             <label><input type="checkbox" checked={direct?.active ? direct.system_pac : routeWindows}
               disabled={directBusy || direct?.active} onChange={event => setRouteWindows(event.target.checked)}/> Подключить приложения через системный PAC Windows</label>
             <p>При включении TGU временно задаст сценарий прокси для выбранных доменов. После остановки восстановит настройки. Отключи галочку для проверки только в мониторе.</p>
@@ -669,7 +732,7 @@ function App() {
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
           </section>
           {direct?.active && <section className="panel settings-panel">
-            <div className="panel-heading"><div><h3>RNMD Direct · {direct.system_pac ? "Windows PAC" : "только проверка"}</h3>
+            <div className="panel-heading"><div><h3>{direct.control ? "Контроль · TLS без изменений" : "RNMD Direct"} · {direct.system_pac ? "Windows PAC" : "только проверка"}</h3>
               <p>Изменено ClientHello за сеанс · {direct.modified}</p></div>
               <button className="button secondary" disabled={directBusy} onClick={() => void directCommand("stop")}>Остановить RNMD</button>
             </div>
@@ -677,7 +740,7 @@ function App() {
             {networkMonitor?.running && networkMonitor.latest?.rnmd_session !== direct.session && <p>Идёт первый парный замер…</p>}
           </section>}
           {networkMonitor?.latest && (!direct?.active || networkMonitor.latest.rnmd_session === direct.session) &&
-            <RouteComparison snapshot={networkMonitor.latest}/>}
+            <RouteComparison key={networkMonitor.latest.rnmd_session} snapshot={networkMonitor.latest}/>}
           {networkMonitor?.last_error && <section className="panel monitor-error"><div className="diagnostic-row"><span className="diagnostic-dot"/><div><b>Ошибка мониторинга</b><small>{networkMonitor.last_error}</small></div></div></section>}
           {networkMonitor && networkMonitor.history?.length > 0 && <section className="panel" style={{paddingBottom:16,marginBottom:14}}>
             <div className="panel-heading"><div><h3>Прямые проверки · история доступности</h3><p>Последние 120 циклов · доля ответивших целей</p></div></div>
