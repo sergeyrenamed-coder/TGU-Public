@@ -2,7 +2,7 @@ name: TGU Desktop CI
 
 on:
   push:
-    branches: [main, feature/direct-engine, feature/windows-dpi-core]
+    branches: [main, feature/direct-engine, feature/windows-dpi-core, feature/windows-vpn-provider-poc]
     paths:
       - "desktop/**"
       - ".github/workflows/build-desktop.yml"
