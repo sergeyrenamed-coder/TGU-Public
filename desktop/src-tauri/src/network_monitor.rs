@@ -1,4 +1,5 @@
 use crate::diagnostics::{self, DiagnosticsSnapshot};
+use crate::monitor_report::{metrics, Metrics, Network, Report};
 use serde::Serialize;
 use std::{
     fs::{self, OpenOptions},
@@ -18,6 +19,8 @@ const MAX_EXPORT_BYTES: u64 = 10 * 1024 * 1024;
 
 #[derive(Default)]
 struct Shared {
+    network: Mutex<Network>,
+    report: Mutex<Report>,
     running: AtomicBool,
     generation: AtomicU64,
     cycles: AtomicU64,
@@ -66,29 +69,36 @@ struct SummaryRow {
 fn update_summary(shared: &Shared, path: &PathBuf, snapshot: &DiagnosticsSnapshot, mode: &str) -> Result<(), String> {
     let mut rows = shared.summary.lock().map_err(|e| e.to_string())?;
     accumulate(&mut rows, snapshot, mode);
+    let comparison = read_lock(&shared.report);
     let report = serde_json::json!({
-        "monitor_version":"0.7", "tls_timeout_ms":6000,
-        "success_criteria":{"https":"any_http_status","websocket":"gateway_hello","dc":"tcp_connect"},
+        "network_comparison": &comparison,
+        "monitor_version":"0.8", "tls_timeout_ms":6000,
+        "success_criteria":{"https":"any_http_status","websocket":"gateway_hello","dc":"tcp_connect","media":"verified_image"},
         "scope":"application_session", "generated_at_ms":snapshot.generated_at_ms,
         "stage_ms_format":["sum_ms","sample_count"], "targets": &*rows
     });
     let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
-    fs::write(path.with_file_name("network-monitor-summary.json"), bytes).map_err(|e| e.to_string())
+    fs::write(path.with_file_name("network-monitor-summary.json"), bytes).map_err(|e| e.to_string())?;
+    fs::write(path.with_file_name("network-monitor-report.txt"), comparison.text(snapshot.generated_at_ms))
+        .map_err(|e| e.to_string())
 }
 
 fn accumulate(rows: &mut std::collections::BTreeMap<String, SummaryRow>, snapshot: &DiagnosticsSnapshot, mode: &str) {
     let direct = snapshot.network_checks.iter().map(|check| ("direct", check));
     let routed = snapshot.rnmd_checks.iter().map(|check| (snapshot.rnmd_mode.unwrap_or("rnmd"), check));
-    let gateway = snapshot.gateway_checks.iter().map(|check| {
+    let gateway = snapshot.gateway_checks.iter().chain(&snapshot.extended_checks).map(|check| {
         let route = if check.proxy.is_some() { snapshot.rnmd_mode.unwrap_or("rnmd") } else { "direct" };
         (route, check)
     });
     for (route, c) in direct.chain(routed).chain(gateway) {
-        let mode = if c.websocket { format!("{mode} | WebSocket") } else { mode.to_owned() };
+        let mode = if c.websocket { format!("{mode} | WebSocket") }
+            else if c.media { format!("{mode} | Media") }
+            else if let Some(family) = c.family { format!("{mode} | {family:?}") }
+            else { mode.to_owned() };
         let row = rows.entry(format!("{mode} | {route} | {}", c.host)).or_default();
         row.checks += 1;
         let success = |check: &diagnostics::NetworkCheck| {
-            if check.websocket { check.outcome == "gateway_hello" } else { check.tls_http }
+            if check.websocket { check.outcome == "gateway_hello" } else if check.media { check.outcome == "media_ok" } else { check.tls_http }
         };
         row.successes += u64::from(success(c));
         row.late_tls += u64::from(c.tls_version.is_some() && c.tls_ms.is_some_and(|ms| ms > 3000));
@@ -108,8 +118,10 @@ fn accumulate(rows: &mut std::collections::BTreeMap<String, SummaryRow>, snapsho
         };
         row.upstream_resets += u64::from(reset);
         if c.proxy.is_some() {
-            let peers = if c.websocket { &snapshot.gateway_checks } else { &snapshot.network_checks };
-            if let Some(plain) = peers.iter().find(|t| t.proxy.is_none() && t.host == c.host) {
+            let peers = if c.websocket { &snapshot.gateway_checks }
+                else if c.family.is_some() || c.media { &snapshot.extended_checks }
+                else { &snapshot.network_checks };
+            if let Some(plain) = peers.iter().find(|t| t.proxy.is_none() && t.host == c.host && t.family == c.family && t.media == c.media) {
                 match (success(plain), success(c)) {
                     (true, false) => row.direct_only += 1,
                     (false, true) => row.proxy_only += 1,
@@ -167,10 +179,12 @@ pub struct NetworkMonitorState {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct HistoryPoint { mode: String, timestamp: u64, telegram: usize, youtube: usize, discord: usize, control: usize, dc: usize }
+pub struct HistoryPoint { network: Network, direct: Metrics, proxy: Metrics, mode: String, timestamp: u64, telegram: usize, youtube: usize, discord: usize, control: usize, dc: usize }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct NetworkMonitorView {
+    pub network: Network,
+    pub report: Report,
     pub running: bool,
     pub interval_seconds: u64,
     pub targets: &'static str,
@@ -189,6 +203,8 @@ fn read_lock<T: Clone + Default>(lock: &Mutex<T>) -> T {
 
 fn view(shared: &Shared) -> NetworkMonitorView {
     NetworkMonitorView {
+        network: read_lock(&shared.network),
+        report: read_lock(&shared.report),
         running: shared.running.load(Ordering::SeqCst),
         interval_seconds: INTERVAL_SECONDS,
         targets: "all",
@@ -238,6 +254,7 @@ pub fn network_monitor_status(state: State<'_, NetworkMonitorState>) -> NetworkM
 #[tauri::command]
 pub fn network_monitor_start(
     app: AppHandle,
+    network: Option<Network>,
     state: State<'_, NetworkMonitorState>,
 ) -> Result<NetworkMonitorView, String> {
     if state.shared.running.swap(true, Ordering::SeqCst) {
@@ -255,13 +272,15 @@ pub fn network_monitor_start(
         Some(path.to_string_lossy().to_string());
     *state.shared.last_error.lock().map_err(|_| "Network monitor error lock poisoned".to_string())? = None;
 
+    let network = network.unwrap_or_default();
+    *state.shared.network.lock().map_err(|e| e.to_string())? = network;
     let generation = state.shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     let shared = state.shared.clone();
     let task_app = app.clone();
     let task = tauri::async_runtime::spawn(async move {
         let mut ticker = tokio::time::interval(Duration::from_secs(INTERVAL_SECONDS));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut last_gateway = None::<(u64, std::time::Instant)>;
+        let mut last_extended = None::<(Option<u64>, std::time::Instant)>;
         loop {
             ticker.tick().await;
             if !shared.running.load(Ordering::SeqCst)
@@ -276,16 +295,21 @@ pub fn network_monitor_start(
             let lab_state = task_app.state::<crate::dpi_lab::LabState>();
             let direct = lab_state.rnmd_status().await;
             let phase = if direct.active { "running" } else { "off" };
-            let mode = if direct.active {
-                format!("RNMD 0.5 · Direct / {}", direct.mode())
+            let profile = if direct.active {
+                let pac = if direct.system_pac { "PAC" } else { "только монитор" };
+                format!("RNMD 0.6 · {} · {pac}", direct.mode())
+            } else if lab["active"].as_bool() == Some(true) || reference["active"].as_bool() == Some(true) {
+                format!("{mode} · RNMD off")
             } else {
-                format!("{mode}; RNMD: {phase}")
+                "Без RNMD".to_string()
             };
-            let gateway = direct.active && !last_gateway.is_some_and(|(session, time)| {
-                session == direct.session && time.elapsed() < Duration::from_secs(60)
+            let mode = format!("{} · {profile}", network.label());
+            let session = direct.active.then_some(direct.session);
+            let extended = !last_extended.is_some_and(|(previous, time)| {
+                session == previous && time.elapsed() < Duration::from_secs(60)
             });
-            if gateway { last_gateway = Some((direct.session, std::time::Instant::now())); }
-            match diagnostics::run_cycle(direct.active.then_some(&direct), gateway).await {
+            let cycle_start = std::time::Instant::now();
+            match diagnostics::run_cycle(direct.active.then_some(&direct), extended).await {
                 Ok(mut snapshot) => {
                     let current = lab_state.rnmd_status().await;
                     if current.session != direct.session || current.active != direct.active
@@ -295,9 +319,10 @@ pub fn network_monitor_start(
                         continue;
                     }
                     let mut record = serde_json::to_value(&snapshot).unwrap_or_default();
-                    record["monitor_version"] = serde_json::json!("0.7");
+                    record["monitor_version"] = serde_json::json!("0.8");
+                    record["network_label"] = serde_json::json!(network);
                     record["dpi_mode"] = serde_json::json!(&mode);
-                    record["rnmd_version"] = serde_json::json!("0.5");
+                    record["rnmd_version"] = serde_json::json!("0.6");
                     record["tls_timeout_ms"] = serde_json::json!(6000);
                     record["app_bytes_down_session"] = serde_json::json!({
                         "googlevideo":current.googlevideo_app_bytes_down,
@@ -314,7 +339,13 @@ pub fn network_monitor_start(
                                 *current_mode = mode.clone();
                             }
                             shared.cycles.fetch_add(1, Ordering::SeqCst);
-                            let mut point = HistoryPoint { mode: mode.clone(), timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
+                            if extended { last_extended = Some((session, cycle_start)); }
+                            if let Ok(mut report) = shared.report.lock() {
+                                report.record(network, &profile, &snapshot);
+                            }
+                            let mut point = HistoryPoint {
+                                network, direct: metrics(&snapshot.network_checks), proxy: metrics(&snapshot.rnmd_checks),
+                                mode: mode.clone(), timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
                             for check in snapshot.network_checks.iter().filter(|c| c.tls_http) {
                                 let h = &check.host;
                                 if h.contains("telegram") || h == "t.me" { point.telegram += 1; }
@@ -328,7 +359,13 @@ pub fn network_monitor_start(
                             }
                             let summary_error = update_summary(&shared, &path, &snapshot, &mode).err();
                             if let Ok(mut latest) = shared.latest.lock() {
-                                // Keep the last gateway result visible, without counting or exporting it twice.
+                                // Cache only for the UI, after writing the original probes once.
+                                if snapshot.extended_checks.is_empty() {
+                                    if let Some(prev) = latest.as_ref().filter(|s| s.rnmd_session == snapshot.rnmd_session) {
+                                        snapshot.extended_checks.clone_from(&prev.extended_checks);
+                                        snapshot.extended_at_ms = prev.extended_at_ms;
+                                    }
+                                }
                                 if snapshot.gateway_checks.is_empty() && direct.active {
                                     if let Some(prev) = latest.as_ref().filter(|s| s.rnmd_session == snapshot.rnmd_session) {
                                         snapshot.gateway_checks.clone_from(&prev.gateway_checks);

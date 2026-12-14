@@ -351,3 +351,19 @@ html,body,#root{width:100%;height:100%;min-width:0;min-height:0;margin:0;overflo
 .probe-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; padding-bottom: 12px; }
 .probe-details { background: #1b1b1b; padding: 12px; font-size: 12px; line-height: 1.7; color: #ccc; overflow-wrap: anywhere; border-radius: 6px; }
 .probe-details b { color: #fff; }
+
+.rn-report { min-width: 0; }
+.rn-report .probe-details { margin-bottom: 8px; }
+.rn-table-wrap { max-width: 100%; overflow-x: auto; }
+.rn-table-wrap table { width: 100%; font-size: 12px; line-height: 1.5; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.rn-table-wrap th, .rn-table-wrap td { padding: 10px 8px; border-bottom: 1px solid #303030; text-align: left; }
+.rn-table-wrap th { color: #aaa; font-weight: 500; }
+.rn-table-wrap small, .form-field small { color: #aaa; display: block; font-size: 11px; line-height: 1.5; }
+.rn-charts { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,290px),1fr)); gap: 12px; }
+.rn-chart { background: #101010; border: 1px solid #323232; border-radius: 9px; padding: 14px; font-size: 12px; }
+.rn-chart svg { display: block; width: 100%; height: 110px; margin: 6px 0; }
+.rn-legend, .rn-axis { display: flex; flex-wrap: wrap; gap: 10px; font-variant-numeric: tabular-nums; }
+.rn-legend { margin: 10px 0; }
+.rn-legend span:last-child { color: #79d6c6; }
+.rn-axis { justify-content: space-between; }
+.rn-chart small,.rn-axis { color: #aaa; font-size: 11px; }

@@ -534,12 +534,22 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     let upstream = timeout(Duration::from_secs(12), async {
         let addresses = tokio::net::lookup_host((host.as_str(),443)).await;
         trace.update(|p| p.dns_ms = Some(started.elapsed().as_millis() as u64));
-        let addresses: Vec<_> = addresses?.collect();
+        let mut addresses: Vec<_> = addresses?.collect();
+        let mut unavailable = false;
         trace.update(|p| {
             p.resolved_ips = addresses.iter().map(|a| a.ip().to_string()).collect();
             p.resolved_ips.sort();
             p.resolved_ips.dedup();
+            // The monitor can request a family only via its in-process registration.
+            if let Some(family) = p.family {
+                addresses.retain(|a| family.matches(a));
+                unavailable = addresses.is_empty();
+                p.family_unavailable = unavailable;
+            }
         });
+        if unavailable {
+            return Err(io::Error::new(io::ErrorKind::AddrNotAvailable, "No address for this family"));
+        }
         let tcp_start = Instant::now();
         trace.update(|p| {
             p.stage = "tcp";

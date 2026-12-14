@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { MonitorPanel, NetworkPicker, type TrafficPoint, type Report, type ExtendedCheck } from "./MonitorPanel";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -64,6 +65,7 @@ type DirectStatus = {
   pac_message: string;
 };
 type NetworkCheck = {
+  classification: string;
   tcp_info: {
     latest: null | {
       rtt_us: number; mss: number; in_flight: number; retrans_bytes: number;
@@ -108,6 +110,8 @@ type DcPortCheck = {
   port: number; reachable: boolean; elapsed_ms: number; detail: string; outcome: string;
 };
 type DiagnosticsSnapshot = {
+  extended_checks?: ExtendedCheck[];
+  extended_at_ms?: number | null;
   generated_at_ms: number;
   network_checks: NetworkCheck[];
   rnmd_checks?: NetworkCheck[];
@@ -121,8 +125,10 @@ type DiagnosticsSnapshot = {
   dc_successes: number;
   dc_total: number;
 };
-type MonitorPoint = { timestamp: number; telegram: number; youtube: number; discord: number; control: number; dc: number };
+type MonitorPoint = TrafficPoint & { timestamp: number; telegram: number; youtube: number; discord: number; control: number; dc: number };
 type NetworkMonitorView = {
+  network: string;
+  report: Report;
   history: MonitorPoint[];
   mode: string;
   running: boolean;
@@ -207,7 +213,8 @@ function ConnectionDetails({ label, check }: {label: string; check: NetworkCheck
       {proxy.paced_writes > 0 && <div>Записей в сокет · {proxy.paced_writes} · {probeTime(proxy.paced_ms)}</div>}
       <div>Изменений ClientHello · {proxy.modified ? 1 : 0}</div>
     </>}
-    <div>{check.detail}</div>
+    <div>{check.classification}</div>
+    {check.failed_stage && <div>{check.detail}</div>}
     {proxy?.error && proxy.error !== check.detail && <div>{proxy.error}</div>}
   </div>;
 }
@@ -262,6 +269,7 @@ function RouteComparison({ snapshot }: { snapshot: DiagnosticsSnapshot }) {
 
 function App() {
   const [direct, setDirect] = useState<DirectStatus | null>(null);
+  const [networkLabel, setNetworkLabel] = useState("Без метки");
   const [routeWindows, setRouteWindows] = useState(false);
   const [profile, setProfile] = useState<DirectProfile>("paced");
   const [directBusy, setDirectBusy] = useState(false);
@@ -274,7 +282,7 @@ function App() {
         command === "start" ? { systemPac: routeWindows, profile } : undefined);
       setDirect(status);
       if (command === "start" && status.active) {
-        setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start"));
+        setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start", { network: networkLabel }));
         setSection("network-monitor");
       }
     } catch (error) {
@@ -563,7 +571,7 @@ function App() {
   async function startNetworkMonitor() {
     setNetworkMonitorBusy(true);
     try {
-      setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start"));
+      setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start", { network: networkLabel }));
       setNotice({ kind: "success", text: "RNMD Network Monitor запущен. Проверка всех целей выполняется каждые 10 секунд." });
     } catch (error) {
       setNotice({ kind: "error", text: `Не удалось запустить Network Monitor: ${String(error)}` });
@@ -730,7 +738,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.5</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.6</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
@@ -743,6 +751,8 @@ function App() {
               </button>
             </div>
             {!rnmdAccount?.has_tgu_plus && !direct?.active && <p>Для запуска войди в RNMD ID с активным TGU+.</p>}
+            <NetworkPicker locked={!!networkMonitor?.running || directBusy || networkMonitorBusy}
+              value={networkMonitor?.running ? networkMonitor.network : networkLabel} change={setNetworkLabel}/>
             <label className="form-field">
               <span>Режим локального прокси</span>
               <select disabled={directBusy || direct?.active}
@@ -755,7 +765,7 @@ function App() {
             </label>
             {(direct?.active ? direct.profile : profile) === "paced" &&
               <p>Прокси передаёт начало TLS-соединения за несколько записей в сокет, сохраняя исходные байты. Дальше данные идут без добавленных пауз.</p>}
-            <p>Монитор сравнит два маршрута для девяти доменов каждые 10 секунд. На TLS отводится 6 секунд. Discord WebSocket проверяется при запуске и затем примерно раз в минуту без авторизации.</p>
+            <p>Монитор сравнит два маршрута для девяти доменов каждые 10 секунд. На TLS отводится 6 секунд. При запуске и примерно раз в минуту проверяются IPv4, IPv6, загрузка двух изображений и Discord WebSocket без авторизации.</p>
             <label><input type="checkbox" checked={direct?.active ? direct.system_pac : routeWindows}
               disabled={directBusy || direct?.active} onChange={event => setRouteWindows(event.target.checked)}/> Подключить приложения через системный PAC Windows</label>
             <p>При включении TGU временно задаст сценарий прокси для выбранных доменов. После остановки восстановит настройки. Отключи галочку для проверки только в мониторе.</p>
@@ -777,7 +787,7 @@ function App() {
           </section>
         </> : section === "network-monitor" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor 0.7</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
+            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor 0.8</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
             <div className="monitor-actions">
               <button className="button secondary" disabled={networkMonitorBusy} onClick={() => void refreshNetworkMonitor()}><RefreshCw size={14}/>Обновить</button>
               {networkMonitor?.running
@@ -792,7 +802,9 @@ function App() {
             <div><span>ЦИКЛЫ</span><strong>{networkMonitor?.cycles ?? 0}</strong></div>
           </div>
           <section className="panel settings-panel">
-            <div className="panel-heading"><div><h3>Локальный экспорт</h3><p>Журнал JSONL содержит IP-адреса и имена адаптеров. Для передачи сводки используй network-monitor-summary.json в той же папке.</p></div><span className={networkMonitor?.running ? "state-pill on" : "state-pill"}>{networkMonitor?.running ? "LIVE" : "IDLE"}</span></div>
+            <div className="panel-heading"><div><h3>Сеть и отчёт</h3><p>network-monitor-report.txt и network-monitor-summary.json обновляются после каждого замера. В журнале JSONL есть IP-адреса и имена адаптеров.</p></div><span className={networkMonitor?.running ? "state-pill on" : "state-pill"}>{networkMonitor?.running ? "LIVE" : "IDLE"}</span></div>
+            <NetworkPicker locked={!!networkMonitor?.running || directBusy || networkMonitorBusy}
+              value={networkMonitor?.running ? networkMonitor.network : networkLabel} change={setNetworkLabel}/>
             <p>Режим на момент проверки: {networkMonitor?.mode || "—"}</p>
             <div className="monitor-export-path">{networkMonitor?.output_path ?? "Путь появится после первого запуска"}</div>
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
@@ -809,6 +821,8 @@ function App() {
             <p>Проверки монитора исключены. Счётчики учитывают только трафик через этот прокси.</p>
             {networkMonitor?.running && networkMonitor.latest?.rnmd_session !== direct.session && <p>Идёт первый парный замер…</p>}
           </section>}
+          {networkMonitor && <MonitorPanel report={networkMonitor.report} history={networkMonitor.history}
+            extra={networkMonitor.latest?.extended_checks} at={networkMonitor.latest?.extended_at_ms}/>}
           {networkMonitor?.latest && (!direct?.active || networkMonitor.latest.rnmd_session === direct.session) &&
             <RouteComparison key={networkMonitor.latest.rnmd_session} snapshot={networkMonitor.latest}/>}
           {networkMonitor?.last_error && <section className="panel monitor-error"><div className="diagnostic-row"><span className="diagnostic-dot"/><div><b>Ошибка мониторинга</b><small>{networkMonitor.last_error}</small></div></div></section>}

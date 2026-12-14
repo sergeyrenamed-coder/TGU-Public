@@ -67,13 +67,33 @@ impl ProbeTrace {
                     check.detail = error.clone();
                 }
             }
+            if details.family_unavailable {
+                check.failed_stage = Some("dns".into());
+                check.outcome = "no_family_address".into();
+                check.detail = "No addresses for requested IP family".into();
+                check.io_error = None;
+                check.os_error = None;
+            }
             check.proxy = Some(details.clone());
         });
     }
 }
 
+#[derive(Copy, Clone, Debug, Serialize, PartialEq, Eq)]
+pub(crate) enum Family { IPv4, IPv6 }
+
+impl Family {
+    pub fn matches(self, addr: &SocketAddr) -> bool {
+        addr.is_ipv4() == (self == Self::IPv4)
+    }
+}
+
 #[derive(Default, Debug, Clone, Serialize)]
 pub(crate) struct ProxyDetails {
+    #[serde(skip)]
+    pub family: Option<Family>,
+    #[serde(skip)]
+    pub family_unavailable: bool,
     #[serde(skip)]
     pub tcp_info: Observation,
     #[serde(skip)]
@@ -127,6 +147,11 @@ impl ProxyDetails {
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct NetworkCheck {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) family: Option<Family>,
+    pub media: bool,
+    pub media_bytes: Option<u64>,
+    pub classification: &'static str,
     pub(crate) tcp_info: Observation,
     pub io_error: Option<&'static str>,
     pub os_error: Option<i32>,
@@ -170,6 +195,9 @@ pub struct DcPortCheck {
 
 #[derive(Default, Debug, Clone, Serialize)]
 pub struct DiagnosticsSnapshot {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub extended_checks: Vec<NetworkCheck>,
+    pub extended_at_ms: Option<u64>,
     pub generated_at_ms: u64,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gateway_checks: Vec<NetworkCheck>,
@@ -265,15 +293,28 @@ pub(crate) async fn connect_tunnel(
 }
 
 async fn check_network_host(host: &'static str, probes: Option<&ProbeRegistry>, websocket: bool) -> NetworkCheck {
+    probe(host, probes, if websocket { Test::Gateway } else { Test::Http }).await
+}
+
+#[derive(Copy, Clone)]
+enum Test { Http, Gateway, Family(Family), Media }
+
+async fn probe(host: &'static str, probes: Option<&ProbeRegistry>, test: Test) -> NetworkCheck {
     let trace = if probes.is_some() { ProbeTrace::new() } else { ProbeTrace::default() };
-    let mut check = run_host_check(host, probes, &trace, websocket).await;
+    let family = match test { Test::Family(f) => Some(f), _ => None };
+    trace.update(|p| p.family = family);
+    let mut check = NetworkCheck {
+        host: host.into(), websocket: matches!(test, Test::Gateway), family,
+        media: matches!(test, Test::Media), ..Default::default()
+    };
+    check = run_host_check(host, probes, &trace, check).await;
     trace.attach(&mut check);
+    check.classification = crate::monitor_report::classify(&check);
     check
 }
 
-async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trace: &ProbeTrace, websocket: bool) -> NetworkCheck {
+async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trace: &ProbeTrace, mut check: NetworkCheck) -> NetworkCheck {
     let started = Instant::now();
-    let mut check = NetworkCheck { host: host.into(), websocket, ..Default::default() };
     macro_rules! fail {
         ($stage:expr, $outcome:expr, $detail:expr) => {{
             check.failed_stage = Some($stage.into());
@@ -304,7 +345,7 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
     } else {
         let dns = timeout(TCP_TIMEOUT, tokio::net::lookup_host((host, 443))).await;
         check.dns_ms = Some(started.elapsed().as_millis() as u64);
-        let addresses: Vec<SocketAddr> = match dns {
+        let mut addresses: Vec<SocketAddr> = match dns {
             Ok(Ok(iter)) => iter.collect(),
             Ok(Err(e)) => io_fail!("dns", "dns_error", e),
             Err(_) => fail!("dns", "timeout", "DNS timed out".into()),
@@ -313,6 +354,12 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
         check.resolved_ips.sort();
         check.resolved_ips.dedup();
         if addresses.is_empty() { fail!("dns", "dns_empty", "No DNS addresses".into()); }
+        if let Some(family) = check.family {
+            addresses.retain(|a| family.matches(a));
+            if addresses.is_empty() {
+                fail!("dns", "no_family_address", "No addresses for requested IP family".into());
+            }
+        }
         let tcp_start = Instant::now();
         let tcp = timeout(TCP_TIMEOUT, TcpStream::connect(addresses.as_slice())).await;
         check.tcp_ms = Some(tcp_start.elapsed().as_millis() as u64);
@@ -357,7 +404,22 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
         check.tls_version = connection.protocol_version().map(|version| format!("{version:?}"));
         check.cipher = connection.negotiated_cipher_suite().map(|suite| format!("{:?}", suite.suite()));
         let http_start = Instant::now();
-        if websocket {
+        if check.media {
+            let response = timeout(Duration::from_secs(4), crate::monitor_media::download(&mut tls, &mut check)).await;
+            check.http_ms = Some(http_start.elapsed().as_millis() as u64);
+            check.https_ms = Some(tls_start.elapsed().as_millis() as u64);
+            match response {
+                Ok(Ok(())) => {
+                    check.outcome = "media_ok".into();
+                    check.detail = format!("Image received, {} bytes", check.media_bytes.unwrap_or_default());
+                }
+                Ok(Err(reason)) => fail!("media", reason, reason.into()),
+                Err(_) => fail!("media", "timeout", "Media download timed out".into()),
+            }
+            check.elapsed_ms = started.elapsed().as_millis() as u64;
+            return check;
+        }
+        if check.websocket {
             let response = timeout(Duration::from_secs(3), gateway_hello(&mut tls, &mut check)).await;
             check.http_ms = Some(http_start.elapsed().as_millis() as u64);
             check.https_ms = Some(tls_start.elapsed().as_millis() as u64);
@@ -373,7 +435,7 @@ async fn run_host_check(host: &'static str, probes: Option<&ProbeRegistry>, trac
             return check;
         }
         let result = timeout(Duration::from_secs(3), async {
-            tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: TGU-Desktop-Diagnostics/0.5\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+            tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\nUser-Agent: TGU-Desktop-Diagnostics/0.6\r\nConnection: close\r\n\r\n").as_bytes()).await?;
             let mut line = Vec::new();
             while line.len() < 4096 {
                 let byte = tls.read_u8().await?;
@@ -481,7 +543,7 @@ pub(crate) async fn run_checks(rnmd: Option<&crate::direct_obfuscation::Transpor
     run_cycle(rnmd, false).await
 }
 
-pub(crate) async fn run_cycle(rnmd: Option<&crate::direct_obfuscation::Transport>, gateway: bool) -> Result<DiagnosticsSnapshot, String> {
+pub(crate) async fn run_cycle(rnmd: Option<&crate::direct_obfuscation::Transport>, extended: bool) -> Result<DiagnosticsSnapshot, String> {
     let adapters = tokio::task::spawn_blocking(adapter_addresses).await.unwrap_or_default();
     let network_future = async {
     let mut network_tasks = futures_util::stream::FuturesUnordered::new();
@@ -531,7 +593,7 @@ pub(crate) async fn run_cycle(rnmd: Option<&crate::direct_obfuscation::Transport
     Ok::<_, String>(dc_checks)
     };
     let gateway_future = async {
-        let Some(transport) = rnmd.filter(|_| gateway) else { return Vec::new() };
+        let Some(transport) = rnmd.filter(|_| extended) else { return Vec::new() };
         let host = "gateway.discord.gg";
         let (direct, proxy) = tokio::join!(
             check_network_host(host, None, true),
@@ -539,10 +601,26 @@ pub(crate) async fn run_cycle(rnmd: Option<&crate::direct_obfuscation::Transport
         );
         vec![direct, proxy]
     };
-    let (mut network_checks, dc_checks, mut rnmd_checks, mut gateway_checks) =
-        tokio::join!(network_future, dc_future, rnmd_future, gateway_future);
+    let extended_future = async {
+        if !extended { return Vec::new(); }
+        let mut tasks = Vec::new();
+        // Keep family-specific and media tests separate from the nine regular pairs.
+        for route in [None, rnmd.map(|t| t.probes.as_ref())].into_iter().take(if rnmd.is_some() { 2 } else { 1 }) {
+            for host in NETWORK_HOSTS.iter().copied().filter(|h| crate::dpi_lab::allowed(h)) {
+                for family in [Family::IPv4, Family::IPv6] {
+                    tasks.push(probe(host, route, Test::Family(family)));
+                }
+            }
+            for host in crate::monitor_media::HOSTS {
+                tasks.push(probe(host, route, Test::Media));
+            }
+        }
+        futures_util::future::join_all(tasks).await
+    };
+    let (mut network_checks, dc_checks, mut rnmd_checks, mut gateway_checks, mut extended_checks) =
+        tokio::join!(network_future, dc_future, rnmd_future, gateway_future, extended_future);
     let dc_checks = dc_checks?;
-    for check in network_checks.iter_mut().chain(rnmd_checks.iter_mut()).chain(gateway_checks.iter_mut()) {
+    for check in network_checks.iter_mut().chain(rnmd_checks.iter_mut()).chain(gateway_checks.iter_mut()).chain(extended_checks.iter_mut()) {
         check.adapter_name = check.local_address.as_ref().and_then(|ip| adapters.get(ip)).cloned();
     }
     let network_successes = network_checks.iter().filter(|check| check.tls_http).count();
@@ -550,6 +628,8 @@ pub(crate) async fn run_cycle(rnmd: Option<&crate::direct_obfuscation::Transport
     let generated_at_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     Ok(DiagnosticsSnapshot {
         generated_at_ms,
+        extended_at_ms: (!extended_checks.is_empty()).then_some(generated_at_ms),
+        extended_checks,
         gateway_checked_at_ms: (!gateway_checks.is_empty()).then_some(generated_at_ms),
         gateway_checks,
         network_total: network_checks.len(),
@@ -631,6 +711,19 @@ mod tests {
         assert!(!is_hello(br#"{"op":10}"#));
         assert!(!is_hello(br#"{"op":0,"d":{"heartbeat_interval":10}}"#));
         assert!(!is_hello(b"bogus"));
+    }
+
+    #[test]
+    fn address_families_do_not_fall_back() {
+        let v4 = "192.0.2.1:443".parse().unwrap();
+        let v6 = "[2001:db8::1]:443".parse().unwrap();
+        assert!(Family::IPv4.matches(&v4) && !Family::IPv4.matches(&v6));
+        assert!(Family::IPv6.matches(&v6) && !Family::IPv6.matches(&v4));
+        let trace = ProbeTrace::new();
+        trace.update(|p| p.family_unavailable = true);
+        let mut check = NetworkCheck::default();
+        trace.attach(&mut check);
+        assert_eq!(check.outcome, "no_family_address");
     }
 
     #[test]

@@ -10,6 +10,8 @@ mod settings;
 mod diagnostics;
 mod tcp_observation;
 mod network_monitor;
+mod monitor_report;
+mod monitor_media;
 mod direct_obfuscation;
 mod dpi;
 mod dpi_lab;
