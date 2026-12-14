@@ -18,7 +18,7 @@ tauri-plugin-opener = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 chrono = { version = "0.4", default-features = false, features = ["std"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "sync", "io-util"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time", "net", "sync", "io-util", "process"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 aes = "0.8"
 ctr = "0.9"
@@ -29,3 +29,8 @@ futures-util = "0.3"
 tokio-tungstenite = { version = "0.26.2", features = ["rustls-tls-webpki-roots"] }
 keyring = { version = "3.6", features = ["windows-native"] }
 aes-gcm = "0.10"
+
+rusqlite = { version = "0.32", features = ["bundled"] }
+tokio-rustls = "0.26"
+webpki-roots = "0.26"
+zip = { version = "2", default-features = false, features = ["deflate"] }

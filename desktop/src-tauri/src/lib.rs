@@ -8,12 +8,13 @@ mod warm_standby;
 mod profiles;
 mod settings;
 mod diagnostics;
-mod dpi;
+mod network_monitor;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(engine::EngineState::default())
+        .manage(network_monitor::NetworkMonitorState::default())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| tray::install(app))
         .on_window_event(tray::on_window_event)
@@ -35,7 +36,15 @@ pub fn run() {
             settings::settings_load,
             settings::settings_save,
             diagnostics::diagnostics_run,
-            dpi::dpi_probe,
+            network_monitor::network_monitor_status,
+            network_monitor::network_monitor_start,
+            network_monitor::network_monitor_stop,
+            network_monitor::network_monitor_run_once,
+            network_monitor::network_monitor_add_target,
+            network_monitor::network_monitor_set_target_enabled,
+            network_monitor::network_monitor_remove_target,
+            network_monitor::network_monitor_export,
+            network_monitor::network_monitor_open_exports,
             engine::engine_status,
             engine::engine_start,
             engine::engine_stop,
