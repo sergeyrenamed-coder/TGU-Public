@@ -8,6 +8,7 @@ mod warm_standby;
 mod profiles;
 mod settings;
 mod diagnostics;
+mod network_monitor;
 mod dpi;
 mod dpi_lab;
 mod double_split;
@@ -18,6 +19,7 @@ mod system_pac;
 pub fn run() {
     tauri::Builder::default()
         .manage(engine::EngineState::default())
+        .manage(network_monitor::NetworkMonitorState::default())
         .manage(dpi_lab::LabState::default())
         .manage(dpi_reference::ReferenceState::default())
         .manage(system_pac::RecoveryStatus::default())
@@ -33,6 +35,9 @@ pub fn run() {
             settings::settings_load,
             settings::settings_save,
             diagnostics::diagnostics_run,
+            network_monitor::network_monitor_status,
+            network_monitor::network_monitor_start,
+            network_monitor::network_monitor_stop,
             engine::engine_status,
             engine::engine_start,
             engine::engine_stop,
