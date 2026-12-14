@@ -1,46 +1,92 @@
-//! RNMD Direct Obfuscation Engine 0.1 — diagnostic foundation.
+//! Windows RNMD Direct. Uses the shared loopback listener and PAC recovery guard.
+use crate::{diagnostics, dpi_lab, dpi_reference};
 use serde::Serialize;
 use tauri::{AppHandle, Manager};
 use tokio::sync::Mutex;
 
-#[derive(Clone, Default, Serialize)]
-pub struct DirectStatus {
+// Only record boundaries change. The TLS handshake transcript, certificates
+// and subsequent encrypted application data belong to the two endpoints.
+pub(crate) fn handshake_records(payload: &[u8], name_start: usize, name_len: usize) -> Vec<&[u8]> {
+    let name_end = name_start + name_len;
+    let mut records = vec![&payload[..4], &payload[4..name_start]];
+    records.extend(payload[name_start..name_end].chunks(4));
+    if name_end < payload.len() {
+        records.push(&payload[name_end..]);
+    }
+    records
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct Transport {
+    pub session: u64,
     pub active: bool,
-    pub phase: String,
-    pub baseline: Option<crate::diagnostics::DiagnosticsSnapshot>,
+    pub system_pac: bool,
+    pub connected: u64,
+    pub modified: u64,
+    pub responses: u64,
+    pub message: String,
+    pub pac_message: String,
+}
+
+#[derive(Serialize)]
+pub struct DirectStatus {
+    #[serde(flatten)]
+    transport: Transport,
+    phase: &'static str,
+    baseline: Option<diagnostics::DiagnosticsSnapshot>,
 }
 
 #[derive(Default)]
-pub struct DirectState(Mutex<DirectStatus>);
+pub struct DirectState(Mutex<Option<diagnostics::DiagnosticsSnapshot>>);
 
 #[tauri::command]
 pub async fn direct_engine_status(app: AppHandle) -> DirectStatus {
-    app.state::<DirectState>().0.lock().await.clone()
+    let transport = app.state::<dpi_lab::LabState>().rnmd_status().await;
+    let baseline = app.state::<DirectState>().0.lock().await.clone();
+    let phase = if transport.active {
+        "running"
+    } else if transport.session != 0 {
+        "stopped"
+    } else if baseline.is_some() {
+        "baseline_ready"
+    } else {
+        "idle"
+    };
+    DirectStatus { transport, phase, baseline }
+}
+
+async fn require_idle(app: &AppHandle) -> Result<(), String> {
+    if app.state::<dpi_lab::LabState>().active().await
+        || app.state::<dpi_reference::ReferenceState>().active().await
+    {
+        return Err("Сначала останови текущий сетевой режим.".into());
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn direct_engine_start(app: AppHandle) -> Result<DirectStatus, String> {
-    let _mode = crate::dpi_reference::MODE_LOCK.lock().await;
-    if app.state::<crate::dpi_lab::LabState>().active().await
-        || app.state::<crate::dpi_reference::ReferenceState>().active().await {
-        return Err("Stop existing DPI engines before collecting a direct baseline.".into());
-    }
-    let state = app.state::<DirectState>();
-    let mut status = state.0.lock().await;
-    let baseline = crate::diagnostics::diagnostics_run(app.clone()).await?;
-    *status = DirectStatus {
-        active: false,
-        phase: "baseline_ready".into(),
-        baseline: Some(baseline),
-    };
-    Ok(status.clone())
+pub async fn direct_engine_baseline(app: AppHandle) -> Result<DirectStatus, String> {
+    let _mode = dpi_reference::MODE_LOCK.lock().await;
+    require_idle(&app).await?;
+    let snapshot = diagnostics::diagnostics_run(app.clone()).await?;
+    *app.state::<DirectState>().0.lock().await = Some(snapshot);
+    Ok(direct_engine_status(app).await)
+}
+
+#[tauri::command]
+pub async fn direct_engine_start(app: AppHandle, system_pac: Option<bool>) -> Result<DirectStatus, String> {
+    let _mode = dpi_reference::MODE_LOCK.lock().await;
+    require_idle(&app).await?;
+    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false)).await?;
+    Ok(direct_engine_status(app).await)
 }
 
 #[tauri::command]
 pub async fn direct_engine_stop(app: AppHandle) -> DirectStatus {
-    let state = app.state::<DirectState>();
-    let mut status = state.0.lock().await;
-    status.active = false;
-    status.phase = "stopped".into();
-    status.clone()
+    let _mode = dpi_reference::MODE_LOCK.lock().await;
+    let lab = app.state::<dpi_lab::LabState>();
+    if lab.rnmd_status().await.active {
+        lab.stop().await;
+    }
+    direct_engine_status(app).await
 }

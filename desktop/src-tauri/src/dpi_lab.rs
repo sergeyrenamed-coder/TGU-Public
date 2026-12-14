@@ -6,14 +6,14 @@ use tauri::{AppHandle, Manager};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::Mutex, task::{JoinHandle, JoinSet}, time::{timeout, interval, MissedTickBehavior}};
 
 const MAX_SESSIONS: usize = 96;
-const PORT: u16 = 18439;
+pub(crate) const PORT: u16 = 18439;
 const CONTROL_HOST: &str = "example.com";
 const HOSTS: &[&str] = &["youtube.com", "googlevideo.com", "ytimg.com", "youtu.be", "youtubei.googleapis.com", "youtube.googleapis.com", "discord.com", "discordapp.com", "discordapp.net", "discord.gg", "discord.media"];
 
 fn domain(host: &str, suffix: &str) -> bool {
     host == suffix || host.strip_suffix(suffix).is_some_and(|p| p.ends_with('.'))
 }
-fn allowed(host: &str) -> bool { HOSTS.iter().any(|d| domain(host, d)) }
+pub(crate) fn allowed(host: &str) -> bool { HOSTS.iter().any(|d| domain(host, d)) }
 fn media(host: &str) -> bool { domain(host, "googlevideo.com") }
 fn group(host: &str) -> &'static str {
     if host == CONTROL_HOST { "CONTROL" }
@@ -65,7 +65,7 @@ fn sni(b: &[u8]) -> Option<(usize, &str)> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Mode { Direct, Micro(usize), Combined, DoubleSplit, PacketOnly, CombinedPacket, Hybrid }
+enum Mode { Rnmd, Direct, Micro(usize), Combined, DoubleSplit, PacketOnly, CombinedPacket, Hybrid }
 fn mode(n: u16) -> Result<Mode,String> {
     match n { 0 => Ok(Mode::Direct), 2|4|8|16|32|64|128|256|512|1024 => Ok(Mode::Micro(n as usize)), 104 => Ok(Mode::Combined), 200 => Ok(Mode::DoubleSplit), 201 => Ok(Mode::PacketOnly), 202 => Ok(Mode::Hybrid), _ => Err("Неизвестный режим TLS.".into()) }
 }
@@ -91,7 +91,7 @@ fn effective(host:&str, selected:Mode, scope:Scope)->Mode{
     }
 }
 fn mode_label(m:Mode)->String{
-    match m {Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B"),Mode::DoubleSplit=>"RNMD DoubleSplit".into(),Mode::PacketOnly=>"RNMD TCP Only".into(),Mode::CombinedPacket=>"Combined + TCP".into(),Mode::Hybrid=>"RNMD Hybrid".into()}
+    match m {Mode::Rnmd=>"RNMD Direct".into(),Mode::Direct=>"Direct".into(),Mode::Combined=>"Combined SNI".into(),Mode::Micro(n)=>format!("TLS Micro {n} B"),Mode::DoubleSplit=>"RNMD DoubleSplit".into(),Mode::PacketOnly=>"RNMD TCP Only".into(),Mode::CombinedPacket=>"Combined + TCP".into(),Mode::Hybrid=>"RNMD Hybrid".into()}
 }
 fn packet_mode(m:Mode)->bool{matches!(m,Mode::DoubleSplit|Mode::PacketOnly|Mode::CombinedPacket)}
 const HYBRID_MODES:[Mode;4]=[Mode::PacketOnly,Mode::CombinedPacket,Mode::DoubleSplit,Mode::Direct];
@@ -140,6 +140,10 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
     let Some((pos, name)) = sni(b) else { return original(); };
     if !name.eq_ignore_ascii_case(host) || !allowed(host) { return original(); }
     let payload = &b[5..];
+    if m == Mode::Rnmd {
+        return crate::direct_obfuscation::handshake_records(payload, pos - 5, name.len())
+            .into_iter().map(|part| record(b, part)).collect();
+    }
     if let Some(size) = match m {Mode::Micro(n)=>Some(n),Mode::DoubleSplit=>Some(double_split::TLS_CHUNK),_=>None} {
         if size == 0 || size >= payload.len() {return original();}
         return payload.chunks(size).map(|p| record(b,p)).collect();
@@ -154,16 +158,19 @@ fn plan(b: &[u8], host: &str, m: Mode) -> Vec<Vec<u8>> {
 #[derive(Default)]
 struct GroupCounters {
     connected:AtomicU64, responses:AtomicU64, no_response:AtomicU64,
+    rnmd: AtomicU64,
     direct:AtomicU64, micro:AtomicU64, combined:AtomicU64, double_split:AtomicU64, packet_only:AtomicU64, combined_packet:AtomicU64, unchanged:AtomicU64,
 }
 #[derive(Serialize)]
 struct GroupSnapshot {
     name:&'static str, connected:u64, responses:u64, no_response:u64,
+    rnmd: u64,
     direct:u64, micro:u64, combined:u64, double_split:u64, packet_only:u64, combined_packet:u64, unchanged:u64,
 }
 impl GroupCounters {
     fn applied(&self,m:Mode,modified:bool){
         let c=match (m,modified) {
+            (Mode::Rnmd,true)=>&self.rnmd,
             (Mode::Direct,_)=>&self.direct,
             (Mode::Micro(_),true)=>&self.micro,
             (Mode::Combined,true)=>&self.combined,
@@ -176,7 +183,7 @@ impl GroupCounters {
     }
     fn snapshot(&self,name:&'static str)->GroupSnapshot {
         let n=|x:&AtomicU64|x.load(Ordering::Relaxed);
-        GroupSnapshot{name,connected:n(&self.connected),responses:n(&self.responses),no_response:n(&self.no_response),direct:n(&self.direct),micro:n(&self.micro),combined:n(&self.combined),double_split:n(&self.double_split),packet_only:n(&self.packet_only),combined_packet:n(&self.combined_packet),unchanged:n(&self.unchanged)}
+        GroupSnapshot{name,rnmd:n(&self.rnmd),connected:n(&self.connected),responses:n(&self.responses),no_response:n(&self.no_response),direct:n(&self.direct),micro:n(&self.micro),combined:n(&self.combined),double_split:n(&self.double_split),packet_only:n(&self.packet_only),combined_packet:n(&self.combined_packet),unchanged:n(&self.unchanged)}
     }
 }
 #[derive(Default)]
@@ -210,10 +217,29 @@ pub struct LabStatus {
     pac_requests: u64, denied: u64, bytes_up: u64, bytes_down: u64,
     responses: u64, no_response: u64, clean_eof: u64, recent: Vec<String>,
 }
-struct Runtime { job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, scope: Scope, system_pac: bool, pac_note: crate::system_pac::Note }
+pub(crate) const RNMD_MODE: u16 = 300;
+struct Runtime { session: u64, job: JoinHandle<()>, stats: Arc<Counters>, mode: u16, scope: Scope, system_pac: bool, pac_note: crate::system_pac::Note }
 #[derive(Default)]
 pub struct LabState(Mutex<Option<Runtime>>);
 impl LabState {
+    pub(crate) async fn rnmd_status(&self) -> crate::direct_obfuscation::Transport {
+        let state = self.0.lock().await;
+        let Some(runtime) = state.as_ref().filter(|r| r.mode == RNMD_MODE) else {
+            return Default::default();
+        };
+        let status = snapshot(Some(runtime));
+        crate::direct_obfuscation::Transport {
+            session: runtime.session,
+            active: status.active,
+            system_pac: status.system_pac,
+            connected: status.connected,
+            modified: status.split,
+            responses: status.responses,
+            message: status.message,
+            pac_message: status.pac_message,
+        }
+    }
+
     pub(crate) async fn active(&self)->bool { self.0.lock().await.as_ref().is_some_and(|r|!r.job.is_finished()) }
     pub async fn stop(&self) {
         let mut state = self.0.lock().await;
@@ -266,6 +292,17 @@ fn system_pac() -> String {
         .replace(") return \"PROXY", ")) return \"PROXY")
         .replace(&format!("127.0.0.1:{PORT}\""),&format!("127.0.0.1:{PORT}; DIRECT\""))
 }
+fn rnmd_pac() -> String {
+    let domains = HOSTS.iter()
+        .map(|host| format!("host === '{host}' || dnsDomainIs(host, '.{host}')"))
+        .collect::<Vec<_>>().join(" || ");
+    format!("function FindProxyForURL(url, host) {{
+        host = host.toLowerCase();
+        if (/^(https|wss):/i.test(url) && ({domains})) return 'PROXY 127.0.0.1:{PORT}; DIRECT';
+        return 'DIRECT';
+    }}")
+}
+
 fn authority(s: &str) -> Option<String> {
     let (host, port) = s.rsplit_once(':')?;
     let host = host.to_ascii_lowercase();
@@ -286,7 +323,7 @@ fn public_ip(ip: std::net::IpAddr) -> bool {
         }
     }
 }
-async fn read_head(s: &mut TcpStream) -> std::io::Result<String> {
+pub(crate) async fn read_head(s: &mut TcpStream) -> std::io::Result<String> {
     let mut b = Vec::new();
     while b.len() < 8192 {
         b.push(s.read_u8().await?);
@@ -345,6 +382,9 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
     }else{
         for (i,p) in parts.iter().enumerate() {
             if i>0 && m == Mode::Combined { tokio::time::sleep(Duration::from_millis(20)).await; }
+            if i > 0 && m == Mode::Rnmd {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             write_up(dst,p,stats).await?;
             if modified {stats.writes.fetch_add(1,Ordering::Relaxed);}
         }
@@ -389,11 +429,13 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     let target = fields.next().unwrap_or("");
     if method == "GET" && (target == "/proxy.pac" || target.starts_with("/proxy.pac?rnmd=")) {
         stats.pac_requests.fetch_add(1,Ordering::Relaxed);
-        let body = if target == "/proxy.pac" {pac()} else {system_pac()};
+        let body = if selected == Mode::Rnmd {
+            rnmd_pac()
+        } else if target == "/proxy.pac" { pac() } else { system_pac() };
         let reply = format!("HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body);
         return client.write_all(reply.as_bytes()).await;
     }
-    let Some(host) = (if method == "CONNECT" { authority(target) } else { None }) else {
+    let Some(host) = (if method == "CONNECT" { authority(target).filter(|h| selected != Mode::Rnmd || allowed(h)) } else { None }) else {
         stats.denied.fetch_add(1,Ordering::Relaxed);
         client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
         return Ok(());
@@ -485,6 +527,18 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
     if app.state::<crate::dpi_reference::ReferenceState>().active().await {return Err("Сначала останови эталонный движок.".into());}
     let m = mode(strategy)?;
     let scope=Scope::parse(scope.as_deref().unwrap_or("youtube"))?;
+    start_transport(app, strategy, m, scope, system_pac.unwrap_or(false)).await
+}
+
+// Both entry points hold MODE_LOCK so a start cannot race logout or another engine.
+pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool) -> Result<(), String> {
+    start_transport(app, RNMD_MODE, Mode::Rnmd, Scope::All, system_pac).await?;
+    Ok(())
+}
+
+async fn start_transport(
+    app: AppHandle, strategy: u16, m: Mode, scope: Scope, system_pac: bool,
+) -> Result<LabStatus, String> {
     let state = app.state::<LabState>();
     let mut r = state.0.lock().await;
     if r.as_ref().is_some_and(|r|!r.job.is_finished()) { return Err("Сначала выключи текущий режим.".into()); }
@@ -494,13 +548,12 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
         if !probe.driver_opened{return Err(probe.message);}
     }
     let listener = TcpListener::bind(("127.0.0.1",PORT)).await.map_err(|e|format!("Локальный порт {PORT}: {e}"))?;
-    let system_pac=system_pac.unwrap_or(false);
     let pac_note=Arc::new(StdMutex::new(String::new()));
     let guard=if system_pac {
         Some(crate::system_pac::Guard::enable(&app,pac_note.clone())?)
     }else{None};
     let stats = Arc::new(Counters::default());
-    stats.reason("Локальный тестовый прокси запущен.");
+    stats.reason(if m == Mode::Rnmd { "RNMD Direct запущен." } else { "Локальный тестовый прокси запущен." });
     let task_stats=stats.clone();
     let task_app=app.clone();
     let job=tokio::spawn(async move {
@@ -541,7 +594,7 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
         sessions.shutdown().await;
         drop(guard);
     });
-    *r=Some(Runtime{job,stats,mode:strategy,scope,system_pac,pac_note});
+    *r=Some(Runtime{session:rand::random::<u32>() as u64 + 1,job,stats,mode:strategy,scope,system_pac,pac_note});
     Ok(snapshot(r.as_ref()))
 }
 
@@ -560,6 +613,84 @@ mod tests {
         let mut hs=vec![1,0,((body.len()>>8)&255) as u8,(body.len()&255) as u8]; hs.extend(body);
         record(&[22,3,1],&hs)
     }
+    #[test]
+    fn rnmd_frames_preserve_the_handshake_and_limit_scope() {
+        for host in ["www.youtube.com", "r1.googlevideo.com", "gateway.discord.gg", "discord.com"] {
+            let input = hello(host);
+            let parts = plan(&input, host, Mode::Rnmd);
+            assert!(parts.len() >= 3);
+            assert!(parts.iter().all(|p| p.len() > 5 && be16(p, 3) == Some(p.len() - 5)));
+            let handshake: Vec<u8> = parts.iter().flat_map(|p| p[5..].iter().copied()).collect();
+            assert_eq!(handshake, input[5..]);
+            assert_eq!(plan(&input, "other.example", Mode::Rnmd), vec![input.clone()]);
+            assert_eq!(plan(&input[..30], host, Mode::Rnmd), vec![input[..30].to_vec()]);
+        }
+        let pac = rnmd_pac();
+        assert!(!pac.contains(CONTROL_HOST));
+        assert!(pac.contains("wss"));
+        assert!(!allowed("discord.com.evil.example"));
+        assert!(!allowed("notyoutube.com"));
+    }
+
+    #[tokio::test]
+    async fn rnmd_local_tls_round_trip() {
+        use tokio_rustls::{TlsAcceptor, TlsConnector, rustls::{
+            ClientConfig, RootCertStore, ServerConfig, crypto::ring,
+            pki_types::{PrivatePkcs8KeyDer, ServerName},
+        }};
+        let provider = Arc::new(ring::default_provider());
+        for host in ["www.youtube.com", "discord.com"] {
+            let identity = rcgen::generate_simple_self_signed(vec![host.to_string()]).unwrap();
+            let cert = identity.cert.der().clone();
+            let key = PrivatePkcs8KeyDer::from(identity.key_pair.serialize_der());
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.clone()).unwrap();
+            let server = ServerConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions().unwrap().with_no_client_auth()
+                .with_single_cert(vec![cert], key.into()).unwrap();
+            let client = ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions().unwrap()
+                .with_root_certificates(roots).with_no_client_auth();
+
+            let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stats = Counters::default();
+            let test = async {
+                let serve = async {
+                    let (socket, _) = origin.accept().await.unwrap();
+                    let mut tls = TlsAcceptor::from(Arc::new(server)).accept(socket).await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        request.push(tls.read_u8().await.unwrap());
+                    }
+                    tls.write_all(b"HTTP/1.1 204 No Content\r\n\r\n").await.unwrap();
+                    tls.flush().await.unwrap();
+                    tls.shutdown().await.unwrap();
+                };
+                let forward = async {
+                    let (mut incoming, _) = proxy.accept().await.unwrap();
+                    let mut outgoing = TcpStream::connect(origin.local_addr().unwrap()).await.unwrap();
+                    first_record(&mut incoming, &mut outgoing, host, Mode::Rnmd,
+                        &stats, "test", &stats.groups[group_index(host)]).await.unwrap();
+                    let _ = tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await;
+                };
+                let request = async {
+                    let socket = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
+                    let name = ServerName::try_from(host).unwrap();
+                    let mut tls = TlsConnector::from(Arc::new(client)).connect(name, socket).await.unwrap();
+                    tls.write_all(format!("GET / HTTP/1.1\r\nHost: {host}\r\n\r\n").as_bytes()).await.unwrap();
+                    tls.flush().await.unwrap();
+                    let mut status = [0; 12];
+                    tls.read_exact(&mut status).await.unwrap();
+                    assert_eq!(&status, b"HTTP/1.1 204");
+                };
+                tokio::join!(serve, forward, request);
+            };
+            timeout(Duration::from_secs(5), test).await.unwrap();
+            assert_eq!(stats.split.load(Ordering::Relaxed), 1);
+        }
+    }
+
     #[test] fn micro_preserves_handshake() {
         // Add an ordinary padding extension to model a large desktop ClientHello.
         for host in ["r1.googlevideo.com","www.youtube.com","discord.com"] {

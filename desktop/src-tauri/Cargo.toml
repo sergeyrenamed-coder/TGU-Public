@@ -38,3 +38,6 @@ fs2 = "0.4"
 [target.'cfg(windows)'.dependencies]
 if-addrs = "0.13"
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading"] }
+
+[dev-dependencies]
+rcgen = { version = "0.13", default-features = false, features = ["ring"] }

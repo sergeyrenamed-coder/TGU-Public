@@ -44,6 +44,10 @@ pub struct DcPortCheck {
 pub struct DiagnosticsSnapshot {
     pub generated_at_ms: u64,
     pub network_checks: Vec<NetworkCheck>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rnmd_checks: Vec<NetworkCheck>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rnmd_session: Option<u64>,
     pub dc_checks: Vec<DcPortCheck>,
     pub network_successes: usize,
     pub network_total: usize,
@@ -106,7 +110,22 @@ fn classify_io(error: &std::io::Error) -> &'static str {
     }
 }
 
-async fn check_network_host(host: &'static str) -> NetworkCheck {
+async fn connect_tunnel(host: &str, port: u16) -> std::io::Result<TcpStream> {
+    use tokio::io::AsyncWriteExt;
+    if !crate::dpi_lab::allowed(host) {
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+    let request = format!("CONNECT {host}:443 HTTP/1.1\r\nHost: {host}:443\r\n\r\n");
+    stream.write_all(request.as_bytes()).await?;
+    let response = crate::dpi_lab::read_head(&mut stream).await?;
+    if !response.starts_with("HTTP/1.1 200 ") {
+        return Err(std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "RNMD CONNECT failed"));
+    }
+    Ok(stream)
+}
+
+async fn check_network_host(host: &'static str, via_rnmd: bool) -> NetworkCheck {
     let started = Instant::now();
     let mut check = NetworkCheck {
         host: host.into(), dns_ms: None, tcp_ms: None, https_ms: None, tls_ms: None, http_ms: None, adapter_name: None,
@@ -123,32 +142,46 @@ async fn check_network_host(host: &'static str) -> NetworkCheck {
             return check;
         }};
     }
-    let dns = timeout(TCP_TIMEOUT, tokio::net::lookup_host((host, 443))).await;
-    check.dns_ms = Some(started.elapsed().as_millis() as u64);
-    let addresses: Vec<SocketAddr> = match dns {
-        Ok(Ok(iter)) => iter.collect(),
-        Ok(Err(e)) => fail!("dns", "dns_error", e.to_string()),
-        Err(_) => fail!("dns", "timeout", "DNS timed out".into()),
+    let stream = if via_rnmd {
+        let tunnel = timeout(Duration::from_secs(3), connect_tunnel(host, crate::dpi_lab::PORT)).await;
+        check.tcp_ms = Some(started.elapsed().as_millis() as u64);
+        match tunnel {
+            Ok(Ok(stream)) => {
+                check.tcp_443 = true;
+                stream
+            }
+            Ok(Err(e)) => fail!("connect", "proxy_error", e.to_string()),
+            Err(_) => fail!("connect", "timeout", "RNMD CONNECT timed out".into()),
+        }
+    } else {
+        let dns = timeout(TCP_TIMEOUT, tokio::net::lookup_host((host, 443))).await;
+        check.dns_ms = Some(started.elapsed().as_millis() as u64);
+        let addresses: Vec<SocketAddr> = match dns {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(e)) => fail!("dns", "dns_error", e.to_string()),
+            Err(_) => fail!("dns", "timeout", "DNS timed out".into()),
+        };
+        check.resolved_ips = addresses.iter().map(|a| a.ip().to_string()).collect();
+        check.resolved_ips.sort();
+        check.resolved_ips.dedup();
+        if addresses.is_empty() { fail!("dns", "dns_empty", "No DNS addresses".into()); }
+        let tcp_start = Instant::now();
+        let tcp = timeout(TCP_TIMEOUT, TcpStream::connect(addresses.as_slice())).await;
+        check.tcp_ms = Some(tcp_start.elapsed().as_millis() as u64);
+        let stream = match tcp {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e)) => fail!("tcp", classify_io(&e), e.to_string()),
+            Err(_) => fail!("tcp", "timeout", "TCP/443 timed out".into()),
+        };
+        check.tcp_443 = true;
+        check.local_address = stream.local_addr().ok().map(|a| a.ip().to_string());
+        let remote = match stream.peer_addr() {
+            Ok(a) => a,
+            Err(e) => fail!("tcp", "network_error", e.to_string()),
+        };
+        check.remote_address = Some(remote.ip().to_string());
+        stream
     };
-    check.resolved_ips = addresses.iter().map(|a| a.ip().to_string()).collect();
-    check.resolved_ips.sort();
-    check.resolved_ips.dedup();
-    if addresses.is_empty() { fail!("dns", "dns_empty", "No DNS addresses".into()); }
-    let tcp_start = Instant::now();
-    let tcp = timeout(TCP_TIMEOUT, TcpStream::connect(addresses.as_slice())).await;
-    check.tcp_ms = Some(tcp_start.elapsed().as_millis() as u64);
-    let stream = match tcp {
-        Ok(Ok(stream)) => stream,
-        Ok(Err(e)) => fail!("tcp", classify_io(&e), e.to_string()),
-        Err(_) => fail!("tcp", "timeout", "TCP/443 timed out".into()),
-    };
-    check.tcp_443 = true;
-    check.local_address = stream.local_addr().ok().map(|a| a.ip().to_string());
-    let remote = match stream.peer_addr() {
-        Ok(a) => a,
-        Err(e) => fail!("tcp", "network_error", e.to_string()),
-    };
-    check.remote_address = Some(remote.ip().to_string());
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
     let roots = RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -240,11 +273,15 @@ fn adapter_addresses() -> std::collections::HashMap<String, String> {
 
 #[tauri::command]
 pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, String> {
+    run_checks(None).await
+}
+
+pub(crate) async fn run_checks(rnmd_session: Option<u64>) -> Result<DiagnosticsSnapshot, String> {
     let adapters = tokio::task::spawn_blocking(adapter_addresses).await.unwrap_or_default();
     let network_future = async {
     let mut network_tasks = futures_util::stream::FuturesUnordered::new();
     for host in NETWORK_HOSTS {
-        network_tasks.push(check_network_host(host));
+        network_tasks.push(check_network_host(host, false));
     }
     let mut network_checks = Vec::new();
     while let Some(result) = futures_util::StreamExt::next(&mut network_tasks).await {
@@ -253,6 +290,13 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
     network_checks.sort_by(|a, b| a.host.cmp(&b.host));
 
     network_checks
+    };
+    let rnmd_future = async {
+        if rnmd_session.is_none() {
+            return Vec::new();
+        }
+        let targets = NETWORK_HOSTS.iter().copied().filter(|h| crate::dpi_lab::allowed(h));
+        futures_util::future::join_all(targets.map(|host| check_network_host(host, true))).await
     };
     let dc_future = async {
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(DC_PARALLELISM));
@@ -283,7 +327,7 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
 
     Ok::<_, String>(dc_checks)
     };
-    let (mut network_checks, dc_checks) = tokio::join!(network_future, dc_future);
+    let (mut network_checks, dc_checks, rnmd_checks) = tokio::join!(network_future, dc_future, rnmd_future);
     let dc_checks = dc_checks?;
     for check in &mut network_checks {
         check.adapter_name = check.local_address.as_ref().and_then(|ip| adapters.get(ip)).cloned();
@@ -297,6 +341,8 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
         dc_total: dc_checks.len(),
         dc_successes,
         network_checks,
+        rnmd_checks,
+        rnmd_session,
         dc_checks,
     })
 }
@@ -304,6 +350,26 @@ pub async fn diagnostics_run(_app: AppHandle) -> Result<DiagnosticsSnapshot, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn monitor_requires_a_successful_tunnel_and_rejects_other_hosts() {
+        let targets = NETWORK_HOSTS.iter().filter(|host| crate::dpi_lab::allowed(host)).count();
+        assert_eq!(targets, 9);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert!(connect_tunnel("example.com", port).await.is_err());
+        for status in ["200 Connection Established", "502 Bad Gateway"] {
+            let peer = async {
+                use tokio::io::AsyncWriteExt;
+                let (mut client, _) = listener.accept().await.unwrap();
+                let request = crate::dpi_lab::read_head(&mut client).await.unwrap();
+                assert!(request.starts_with("CONNECT discord.com:443 HTTP/1.1\r\n"));
+                client.write_all(format!("HTTP/1.1 {status}\r\n\r\n").as_bytes()).await.unwrap();
+            };
+            let (result, _) = tokio::join!(connect_tunnel("discord.com", port), peer);
+            assert_eq!(result.is_ok(), status.starts_with("200"));
+        }
+    }
 
     #[test]
     fn includes_reference_ports_for_all_five_telegram_data_centers() {

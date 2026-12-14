@@ -40,12 +40,14 @@ struct SummaryRow {
 
 fn update_summary(shared: &Shared, path: &PathBuf, snapshot: &DiagnosticsSnapshot, mode: &str) -> Result<(), String> {
     let mut rows = shared.summary.lock().map_err(|e| e.to_string())?;
-    for c in &snapshot.network_checks {
-        let row = rows.entry(format!("{mode} | {}", c.host)).or_default();
+    let direct = snapshot.network_checks.iter().map(|check| ("direct", check));
+    let routed = snapshot.rnmd_checks.iter().map(|check| ("rnmd", check));
+    for (route, c) in direct.chain(routed) {
+        let row = rows.entry(format!("{mode} | {route} | {}", c.host)).or_default();
         row.checks += 1;
         row.successes += u64::from(c.tls_http);
         *row.outcomes.entry(format!("{}:{}", c.failed_stage.as_deref().unwrap_or("complete"), c.outcome)).or_default() += 1;
-        for (stage, ms) in [("dns", c.dns_ms), ("tcp", c.tcp_ms), ("tls", c.tls_ms), ("http", c.http_ms)] {
+        for (stage, ms) in [("dns", c.dns_ms), (if route == "rnmd" { "connect" } else { "tcp" }, c.tcp_ms), ("tls", c.tls_ms), ("http", c.http_ms)] {
             if let Some(ms) = ms {
                 let pair = row.stage_ms.entry(stage.into()).or_default();
                 pair.0 += ms;
@@ -62,7 +64,7 @@ fn update_summary(shared: &Shared, path: &PathBuf, snapshot: &DiagnosticsSnapsho
         pair.0 += c.elapsed_ms;
         pair.1 += 1;
     }
-    let report = serde_json::json!({"monitor_version":"0.3","scope":"application_session","generated_at_ms":snapshot.generated_at_ms,"stage_ms_format":["sum_ms","sample_count"],"targets": &*rows});
+    let report = serde_json::json!({"monitor_version":"0.4","scope":"application_session","generated_at_ms":snapshot.generated_at_ms,"stage_ms_format":["sum_ms","sample_count"],"targets": &*rows});
     let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
     fs::write(path.with_file_name("network-monitor-summary.json"), bytes).map_err(|e| e.to_string())
 }
@@ -178,19 +180,36 @@ pub fn network_monitor_start(
             let lab = serde_json::to_value(crate::dpi_lab::dpi_lab_status(task_app.clone()).await).unwrap_or_default();
             let reference = serde_json::to_value(crate::dpi_reference::dpi_reference_status(task_app.clone()).await).unwrap_or_default();
             let mode = format!("DPI Lab: {}; Reference: {}", if lab["active"].as_bool() == Some(true) { format!("{} / {}", lab["mode"], lab["scope"]) } else { "off".into() }, if reference["active"].as_bool() == Some(true) { reference["strategy"].to_string() } else { "off".into() });
-            let direct = crate::direct_obfuscation::direct_engine_status(task_app.clone()).await;
-            let phase = if direct.phase.is_empty() { "idle" } else { direct.phase.as_str() };
-            let mode = format!("{mode}; RNMD: {phase}");
-            if let Ok(mut current) = shared.mode.lock() { *current = mode.clone(); }
-            match diagnostics::diagnostics_run(task_app.clone()).await {
+            let lab_state = task_app.state::<crate::dpi_lab::LabState>();
+            let direct = lab_state.rnmd_status().await;
+            let session = direct.active.then_some(direct.session);
+            let phase = if direct.active { "running" } else { "off" };
+            let mode = if direct.active {
+                "RNMD: running · Direct / RNMD".to_string()
+            } else {
+                format!("{mode}; RNMD: {phase}")
+            };
+            match diagnostics::run_checks(session).await {
                 Ok(snapshot) => {
+                    let current = lab_state.rnmd_status().await;
+                    if current.session != direct.session || current.active != direct.active
+                        || !shared.running.load(Ordering::SeqCst)
+                        || shared.generation.load(Ordering::SeqCst) != generation
+                    {
+                        continue;
+                    }
                     let mut record = serde_json::to_value(&snapshot).unwrap_or_default();
-                    record["monitor_version"] = serde_json::json!("0.3");
+                    record["monitor_version"] = serde_json::json!("0.4");
                     record["dpi_mode"] = serde_json::json!(&mode);
                     record["rnmd_active"] = serde_json::json!(direct.active);
-                    record["rnmd_phase"] = serde_json::json!(&direct.phase);
+                    record["rnmd_phase"] = serde_json::json!(phase);
+                    record["rnmd_system_pac"] = serde_json::json!(direct.system_pac);
+                    record["rnmd_modified_total"] = serde_json::json!(current.modified);
                     match append_snapshot(&path, &record) {
                         Ok(()) => {
+                            if let Ok(mut current_mode) = shared.mode.lock() {
+                                *current_mode = mode.clone();
+                            }
                             shared.cycles.fetch_add(1, Ordering::SeqCst);
                             let mut point = HistoryPoint { mode: mode.clone(), timestamp: snapshot.generated_at_ms, telegram: 0, youtube: 0, discord: 0, control: 0, dc: snapshot.dc_successes };
                             for check in snapshot.network_checks.iter().filter(|c| c.tls_http) {

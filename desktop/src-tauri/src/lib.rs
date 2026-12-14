@@ -38,6 +38,7 @@ pub fn run() {
             settings::settings_save,
             diagnostics::diagnostics_run,
             direct_obfuscation::direct_engine_status,
+            direct_obfuscation::direct_engine_baseline,
             direct_obfuscation::direct_engine_start,
             direct_obfuscation::direct_engine_stop,
             network_monitor::network_monitor_status,
