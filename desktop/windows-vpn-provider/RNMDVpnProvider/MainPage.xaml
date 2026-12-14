@@ -1,0 +1,18 @@
+<Page
+    x:Class="RNMDVpnProvider.MainPage"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <Grid Background="{ThemeResource ApplicationPageBackgroundThemeBrush}" Padding="28">
+        <StackPanel Spacing="14" MaxWidth="680" HorizontalAlignment="Left">
+            <TextBlock Text="RNMD VPN Provider" FontSize="30" FontWeight="SemiBold"/>
+            <TextBlock Text="Experimental Windows VPN Platform companion for TGU Desktop." TextWrapping="Wrap"/>
+            <TextBlock Text="Safety mode: only 198.18.0.0/15 is routed. No normal Internet traffic is forwarded." TextWrapping="Wrap"/>
+            <StackPanel Orientation="Horizontal" Spacing="8">
+                <Button Content="Install profile" Click="Install_Click"/>
+                <Button Content="Connect" Click="Connect_Click"/>
+                <Button Content="Disconnect" Click="Disconnect_Click"/>
+            </StackPanel>
+            <TextBlock x:Name="StatusText" Text="Ready" TextWrapping="Wrap"/>
+        </StackPanel>
+    </Grid>
+</Page>
