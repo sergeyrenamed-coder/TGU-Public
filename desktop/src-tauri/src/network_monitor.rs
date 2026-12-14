@@ -24,9 +24,47 @@ struct Shared {
     latest: Mutex<Option<DiagnosticsSnapshot>>,
     history: Mutex<Vec<HistoryPoint>>,
     mode: Mutex<String>,
+    summary: Mutex<std::collections::BTreeMap<String, SummaryRow>>,
     last_error: Mutex<Option<String>>,
     output_path: Mutex<Option<String>>,
     task: Mutex<Option<JoinHandle<()>>>,
+}
+
+#[derive(Default, Clone, Serialize)]
+struct SummaryRow {
+    checks: u64,
+    successes: u64,
+    outcomes: std::collections::BTreeMap<String, u64>,
+    stage_ms: std::collections::BTreeMap<String, (u64, u64)>,
+}
+
+fn update_summary(shared: &Shared, path: &PathBuf, snapshot: &DiagnosticsSnapshot, mode: &str) -> Result<(), String> {
+    let mut rows = shared.summary.lock().map_err(|e| e.to_string())?;
+    for c in &snapshot.network_checks {
+        let row = rows.entry(format!("{mode} | {}", c.host)).or_default();
+        row.checks += 1;
+        row.successes += u64::from(c.tls_http);
+        *row.outcomes.entry(format!("{}:{}", c.failed_stage.as_deref().unwrap_or("complete"), c.outcome)).or_default() += 1;
+        for (stage, ms) in [("dns", c.dns_ms), ("tcp", c.tcp_ms), ("tls", c.tls_ms), ("http", c.http_ms)] {
+            if let Some(ms) = ms {
+                let pair = row.stage_ms.entry(stage.into()).or_default();
+                pair.0 += ms;
+                pair.1 += 1;
+            }
+        }
+    }
+    for c in &snapshot.dc_checks {
+        let row = rows.entry(format!("{mode} | {}:{}", c.address, c.port)).or_default();
+        row.checks += 1;
+        row.successes += u64::from(c.reachable);
+        *row.outcomes.entry(c.outcome.clone()).or_default() += 1;
+        let pair = row.stage_ms.entry("tcp".into()).or_default();
+        pair.0 += c.elapsed_ms;
+        pair.1 += 1;
+    }
+    let report = serde_json::json!({"monitor_version":"0.3","scope":"application_session","generated_at_ms":snapshot.generated_at_ms,"stage_ms_format":["sum_ms","sample_count"],"targets": &*rows});
+    let bytes = serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?;
+    fs::write(path.with_file_name("network-monitor-summary.json"), bytes).map_err(|e| e.to_string())
 }
 
 #[derive(Default)]
@@ -161,11 +199,12 @@ pub fn network_monitor_start(
                                 history.push(point);
                                 if history.len() > 120 { history.remove(0); }
                             }
+                            let summary_error = update_summary(&shared, &path, &snapshot, &mode).err();
                             if let Ok(mut latest) = shared.latest.lock() {
                                 *latest = Some(snapshot);
                             }
                             if let Ok(mut error) = shared.last_error.lock() {
-                                *error = None;
+                                *error = summary_error;
                             }
                         }
                         Err(error) => {
