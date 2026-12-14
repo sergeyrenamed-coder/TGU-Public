@@ -320,13 +320,12 @@ fn export_results(app: &AppHandle, format: &str, results: &[MonitorResult]) -> R
         "zip" => {
             let file = File::create(&path).map_err(|error| error.to_string())?;
             let mut archive = ZipWriter::new(file);
-            let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
-            archive.start_file("results.json", options).map_err(|error| error.to_string())?;
+            archive.start_file("results.json", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).map_err(|error| error.to_string())?;
             archive.write_all(json.as_bytes()).map_err(|error| error.to_string())?;
-            archive.start_file("results.csv", options).map_err(|error| error.to_string())?;
+            archive.start_file("results.csv", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).map_err(|error| error.to_string())?;
             archive.write_all(csv.as_bytes()).map_err(|error| error.to_string())?;
             let summary = format!("RNMD Network Monitor export\nGenerated at: {stamp}\nRecords: {}\nRetention: {} days\n", results.len(), RETENTION_DAYS);
-            archive.start_file("summary.txt", options).map_err(|error| error.to_string())?;
+            archive.start_file("summary.txt", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).map_err(|error| error.to_string())?;
             archive.write_all(summary.as_bytes()).map_err(|error| error.to_string())?;
             archive.finish().map_err(|error| error.to_string())?;
         }
@@ -359,7 +358,7 @@ fn validate_target_input(name: &str, input: &str) -> Result<MonitorTarget, Strin
         return Err("Поддерживаются только HTTPS-адреса без логина и пароля.".into());
     }
     if parsed.query().is_some() || parsed.fragment().is_some() { return Err("Query-параметры и fragment не поддерживаются.".into()); }
-    let host = parsed.host_str().ok_or("В адресе отсутствует домен.")?.trim_matches(['[', ']']).to_ascii_lowercase();
+    let host = parsed.host_str().ok_or("В адресе отсутствует домен.")?.trim_start_matches('[').trim_end_matches(']').to_ascii_lowercase();
     if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") { return Err("Локальные имена и локальные сети не разрешены.".into()); }
     if let Ok(ip) = host.parse::<IpAddr>() {
         if !is_public_ip(ip) { return Err("Частные, loopback и служебные IP-адреса запрещены.".into()); }
@@ -401,6 +400,7 @@ async fn probe_icmp(host: &str) -> MonitorStage {
     command.args(["-n", "1", "-w", "1000", host]);
     #[cfg(not(windows))]
     command.args(["-c", "1", "-W", "1", host]);
+    command.kill_on_drop(true);
     match timeout(ICMP_TIMEOUT + Duration::from_millis(250), command.output()).await {
         Ok(Ok(output)) if output.status.success() => MonitorStage::ok(started.elapsed().as_millis() as u64, "Получен ICMP Echo Reply."),
         Ok(Ok(_)) => MonitorStage::fail(Some(started.elapsed().as_millis() as u64), "ICMP-ответ не получен. Это не означает, что HTTPS-сайт недоступен."),
@@ -639,12 +639,6 @@ async fn ensure_database(app: &AppHandle) -> Result<(), String> {
     let app = app.clone();
     tokio::task::spawn_blocking(move || open_database(&app).map(|_| ())).await.map_err(|error| error.to_string())?
 }
-async fn current_snapshot(app: &AppHandle, state: &NetworkMonitorState) -> Result<NetworkMonitorSnapshot, String> {
-    let runtime = state.inner.lock().await;
-    let snapshot = load_snapshot(app, runtime.running, runtime.mode, runtime.proxy_profile_id.clone(), runtime.proxy_profile_name.clone()).await;
-    snapshot
-}
-
 #[tauri::command]
 pub async fn network_monitor_status(app: AppHandle, state: State<'_, NetworkMonitorState>) -> Result<NetworkMonitorSnapshot, String> {
     ensure_database(&app).await?;
