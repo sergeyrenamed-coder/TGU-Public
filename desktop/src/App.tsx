@@ -43,11 +43,11 @@ type EngineStatus = {
 };
 type NetworkCheck = {
   host: string; tcp_443: boolean; tls_http: boolean; http_status: number | null;
-  elapsed_ms: number; detail: string;
+  elapsed_ms: number; detail: string; outcome: string;
 };
 type DcPortCheck = {
   dc_label: string; address: string; address_family: string; source: string;
-  port: number; reachable: boolean; elapsed_ms: number; detail: string;
+  port: number; reachable: boolean; elapsed_ms: number; detail: string; outcome: string;
 };
 type DiagnosticsSnapshot = {
   generated_at_ms: number;
@@ -61,6 +61,7 @@ type DiagnosticsSnapshot = {
 type MonitorPoint = { timestamp: number; telegram: number; youtube: number; discord: number; control: number; dc: number };
 type NetworkMonitorView = {
   history: MonitorPoint[];
+  mode: string;
   running: boolean;
   interval_seconds: number;
   targets: string;
@@ -523,11 +524,11 @@ function App() {
             </div>
             <section className="panel">
               <div className="panel-heading"><div><h3>Сеть и TLS</h3><p>TCP/443, TLS handshake и HTTP-ответ</p></div></div>
-              {diagnostics.network_checks.map(check => <div className="diagnostic-row" key={check.host}><span className={check.tls_http ? "diagnostic-dot success" : check.tcp_443 ? "diagnostic-dot warning" : "diagnostic-dot"}/><div><b>{check.host}</b><small>{check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+              {diagnostics.network_checks.map(check => <div className="diagnostic-row" key={check.host}><span className={check.tls_http ? "diagnostic-dot success" : check.tcp_443 ? "diagnostic-dot warning" : "diagnostic-dot"}/><div><b>{check.host}</b><small>{check.outcome} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
             </section>
             <section className="panel">
               <div className="panel-heading"><div><h3>Telegram DC и access points</h3><p>TCP-подключение к reference IPv4/IPv6 адресам на 80 и 443</p></div></div>
-              {diagnostics.dc_checks.map((check, index) => <div className="diagnostic-row" key={`${check.address}-${check.port}-${index}`}><span className={check.reachable ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>{check.dc_label} · {check.address}:{check.port}</b><small>{check.address_family} · {check.source} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+              {diagnostics.dc_checks.map((check, index) => <div className="diagnostic-row" key={`${check.address}-${check.port}-${index}`}><span className={check.reachable ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>{check.dc_label} · {check.address}:{check.port}</b><small>{check.address_family} · {check.source} · {check.outcome} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
               <div className="panel-footer"><span>Список адресов — диагностический reference snapshot; актуальный список DC определяется Telegram.</span></div>
             </section>
           </>}
@@ -550,6 +551,7 @@ function App() {
           </div>
           <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>Локальный экспорт</h3><p>Результаты сохраняются на этом компьютере в формате JSON Lines.</p></div><span className={networkMonitor?.running ? "state-pill on" : "state-pill"}>{networkMonitor?.running ? "LIVE" : "IDLE"}</span></div>
+            <p>Режим на момент проверки: {networkMonitor?.mode || "—"}</p>
             <div className="monitor-export-path">{networkMonitor?.output_path ?? "Путь появится после первого запуска"}</div>
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
           </section>
@@ -567,11 +569,11 @@ function App() {
             </div>
             <section className="panel">
               <div className="panel-heading"><div><h3>Сеть и TLS</h3><p>TCP/443, TLS handshake и HTTP-ответ</p></div></div>
-              {networkMonitor.latest.network_checks.map(check => <div className="diagnostic-row" key={check.host}><span className={check.tls_http ? "diagnostic-dot success" : check.tcp_443 ? "diagnostic-dot warning" : "diagnostic-dot"}/><div><b>{check.host}</b><small>{check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+              {networkMonitor.latest.network_checks.map(check => <div className="diagnostic-row" key={check.host}><span className={check.tls_http ? "diagnostic-dot success" : check.tcp_443 ? "diagnostic-dot warning" : "diagnostic-dot"}/><div><b>{check.host}</b><small>{check.outcome} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
             </section>
             <section className="panel">
               <div className="panel-heading"><div><h3>Telegram DC и access points</h3><p>TCP-подключение к reference IPv4/IPv6 адресам на портах 80 и 443</p></div></div>
-              {networkMonitor.latest.dc_checks.map((check, index) => <div className="diagnostic-row" key={`${check.address}-${check.port}-${index}`}><span className={check.reachable ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>{check.dc_label} · {check.address}:{check.port}</b><small>{check.address_family} · {check.source} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
+              {networkMonitor.latest.dc_checks.map((check, index) => <div className="diagnostic-row" key={`${check.address}-${check.port}-${index}`}><span className={check.reachable ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>{check.dc_label} · {check.address}:{check.port}</b><small>{check.address_family} · {check.source} · {check.outcome} · {check.detail}</small></div><strong>{check.elapsed_ms} мс</strong></div>)}
             </section>
           </> : <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Мониторинг ещё не запускался</b><span>После запуска первый цикл начнётся сразу, затем проверки будут повторяться с интервалом 10 секунд.</span></div>}
         </> : section === "account" ? <>
