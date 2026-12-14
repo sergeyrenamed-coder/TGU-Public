@@ -34,7 +34,7 @@ The Windows VPN API requires the restricted networkingVpnProvider capability. Mi
 - .NET Native / UWP tooling provided by the Visual Studio workload.
 - TGU Desktop source tree for the Tauri side.
 
-Open RNMDVpnProvider.sln, select x64 + Debug, then build RNMDVpnProvider. If Visual Studio asks to create a test certificate, create one whose publisher is CN=RNMDTEAM, matching Package.appxmanifest.
+Install the Visual Studio 2022 workload named Universal Windows Platform development and the Windows 10/11 SDK. Open RNMDVpnProvider.sln. Before packaging, right-click the RNMDVpnProvider app project, choose Publish → Create App Packages → Sideloading, and create a test signing certificate whose publisher is CN=RNMDTEAM, matching Package.appxmanifest. Then select x64 + Debug and build/deploy the app project.
 
 Install the generated MSIX/AppX package and its test certificate on the development PC. This is a development sideload, not a production installer. Do not distribute the test certificate privately.
 
