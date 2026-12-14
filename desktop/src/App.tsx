@@ -7,11 +7,11 @@ import {
   Activity, Bookmark, CheckCircle2, ChevronRight, CircleHelp,
   ExternalLink, Globe2, Heart, History, LayoutDashboard, LoaderCircle,
   Network, Plus, Power, RefreshCw, Save, Search, Server, Settings,
-  ShieldCheck, SlidersHorizontal, Star, Trash2, Wifi, X, XCircle,
+  SlidersHorizontal, Star, Trash2, Wifi, X, XCircle, Radar, Download,
   PanelLeftClose, PanelLeftOpen, UserRound, LogOut, Minus, Square
 } from "lucide-react";
 
-type Section = "overview" | "catalog" | "selector" | "profiles" | "diagnostics" | "favorites" | "history" | "settings" | "account" | "about";
+type Section = "overview" | "catalog" | "selector" | "profiles" | "diagnostics" | "network-monitor" | "favorites" | "history" | "settings" | "account" | "about";
 type RnmdDevice = { id: string; device_name: string; platform: string; last_seen_at: string };
 type RnmdOrder = { id: string; product_code: string; status: string; currency: string; amount_minor: number; created_at: string };
 type RnmdAccount = { user_id: string; display_name: string; telegram_username: string | null; avatar_url: string | null; devices: RnmdDevice[]; orders: RnmdOrder[]; has_tgu_plus: boolean };
@@ -120,18 +120,27 @@ type DcPortCheck = {
   dc_label: string; address: string; address_family: string; source: string;
   port: number; reachable: boolean; elapsed_ms: number; detail: string;
 };
-type DpiProbeStatus = {
-  platform: string;
-  status: string;
-  elevated: boolean;
-  winws2_found: boolean;
-  windivert_dll_found: boolean;
-  windivert_driver_found: boolean;
-  cygwin_runtime_found: boolean;
-  runtime_started: boolean;
-  resource_directory: string;
-  message: string;
+type MonitorMode = "direct" | "socks5";
+type MonitorStage = { status: string; elapsed_ms: number | null; detail: string };
+type MonitorTarget = {
+  id: string; name: string; host: string; path: string; port: number;
+  group_name: string; enabled: boolean; built_in: boolean;
 };
+type MonitorResult = {
+  target_id: string; target_name: string; host: string; group_name: string;
+  mode: MonitorMode; checked_at_ms: number; overall_status: string;
+  dns: MonitorStage; tcp: MonitorStage; proxy_connect: MonitorStage;
+  tls: MonitorStage; http: MonitorStage; icmp: MonitorStage;
+  resolved_ip: string | null; ip_family: string | null; tls_version: string | null;
+  alpn: string | null; certificate_sha256: string | null; http_status: number | null;
+  proxy_profile_name: string | null;
+};
+type NetworkMonitorSnapshot = {
+  running: boolean; mode: MonitorMode; proxy_profile_id: string | null;
+  proxy_profile_name: string | null; interval_seconds: number;
+  targets: MonitorTarget[]; results: MonitorResult[]; last_cycle_ms: number | null;
+};
+type MonitorExportResult = { path: string; records: number; format: string };
 type DiagnosticsSnapshot = {
   generated_at_ms: number;
   network_checks: NetworkCheck[];
@@ -167,6 +176,7 @@ const nav: { id: Section; label: string; icon: typeof LayoutDashboard }[] = [
   { id: "selector", label: "Автоподбор", icon: SlidersHorizontal },
   { id: "profiles", label: "Мои прокси", icon: Bookmark },
   { id: "diagnostics", label: "Диагностика", icon: Activity },
+  { id: "network-monitor", label: "Монитор сети", icon: Radar },
   { id: "favorites", label: "Избранное", icon: Heart },
   { id: "history", label: "История", icon: History }
 ];
@@ -201,9 +211,19 @@ function App() {
   const [historyEntries, setHistoryEntries] = useState<HistoryEntry[]>([]);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
-  const [dpiProbe, setDpiProbe] = useState<DpiProbeStatus | null>(null);
-  const [dpiProbeLoading, setDpiProbeLoading] = useState(false);
   const [diagnosticsRunning, setDiagnosticsRunning] = useState(false);
+  const [monitorSnapshot, setMonitorSnapshot] = useState<NetworkMonitorSnapshot | null>(null);
+  const [monitorLoading, setMonitorLoading] = useState(false);
+  const [monitorBusy, setMonitorBusy] = useState(false);
+  const [monitorMode, setMonitorMode] = useState<MonitorMode>("direct");
+  const [monitorProxyProfileId, setMonitorProxyProfileId] = useState("");
+  const [monitorMessage, setMonitorMessage] = useState<string | null>(null);
+  const [monitorNewTargetName, setMonitorNewTargetName] = useState("");
+  const [monitorNewTargetAddress, setMonitorNewTargetAddress] = useState("");
+  const [monitorExportFormat, setMonitorExportFormat] = useState<"csv" | "json" | "zip">("zip");
+  const [monitorExportDays, setMonitorExportDays] = useState(1);
+  const [monitorExporting, setMonitorExporting] = useState(false);
+  const [monitorExportResult, setMonitorExportResult] = useState<MonitorExportResult | null>(null);
   const [desktopSettings, setDesktopSettings] = useState<DesktopSettings | null>(null);
   const [settingsLoading, setSettingsLoading] = useState(false);
   const [settingsSaving, setSettingsSaving] = useState(false);
@@ -337,19 +357,6 @@ function App() {
       setBackendAvailable(false);
     } finally {
       setChecking(false);
-    }
-  }
-
-  async function runDpiProbe() {
-    setDpiProbeLoading(true);
-    try {
-      const result = await invoke<DpiProbeStatus>("dpi_probe");
-      setDpiProbe(result);
-      setNotice({ kind: result.status === "ready_for_runtime" ? "success" : "info", text: result.message });
-    } catch (error) {
-      setNotice({ kind: "error", text: `Проверка TGU DPI не удалась: ${String(error)}` });
-    } finally {
-      setDpiProbeLoading(false);
     }
   }
 
@@ -649,6 +656,172 @@ function App() {
     }
   }
 
+
+  async function loadNetworkMonitor(silent = false) {
+    if (!silent) setMonitorLoading(true);
+    try {
+      const snapshot = await invoke<NetworkMonitorSnapshot>("network_monitor_status");
+      setMonitorSnapshot(snapshot);
+      setMonitorMode(snapshot.mode);
+      if (snapshot.proxy_profile_id) setMonitorProxyProfileId(snapshot.proxy_profile_id);
+      else if (!monitorProxyProfileId) {
+        const socks = profiles.profiles.filter(profile => profile.protocol.toLowerCase().includes("socks"));
+        const selected = socks.find(profile => profile.id === profiles.selected_id) ?? socks[0];
+        if (selected) setMonitorProxyProfileId(selected.id);
+      }
+    } catch (error) {
+      setMonitorMessage(String(error));
+    } finally {
+      if (!silent) setMonitorLoading(false);
+    }
+  }
+
+  async function startNetworkMonitor() {
+    if (monitorMode === "socks5" && !monitorProxyProfileId) {
+      setMonitorMessage("Сначала выбери сохранённый SOCKS5-профиль.");
+      return;
+    }
+    setMonitorBusy(true);
+    setMonitorMessage(null);
+    try {
+      const snapshot = await invoke<NetworkMonitorSnapshot>("network_monitor_start", {
+        mode: monitorMode,
+        proxyProfileId: monitorMode === "socks5" ? monitorProxyProfileId : null
+      });
+      setMonitorSnapshot(snapshot);
+      setMonitorMessage("Мониторинг запущен. Первая проверка выполняется.");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    } finally {
+      setMonitorBusy(false);
+    }
+  }
+
+  async function stopNetworkMonitor() {
+    setMonitorBusy(true);
+    try {
+      setMonitorSnapshot(await invoke<NetworkMonitorSnapshot>("network_monitor_stop"));
+      setMonitorMessage("Мониторинг остановлен. История измерений сохранена.");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    } finally {
+      setMonitorBusy(false);
+    }
+  }
+
+  async function runNetworkMonitorOnce() {
+    if (monitorMode === "socks5" && !monitorProxyProfileId) {
+      setMonitorMessage("Сначала выбери сохранённый SOCKS5-профиль.");
+      return;
+    }
+    setMonitorBusy(true);
+    setMonitorMessage(null);
+    try {
+      const snapshot = await invoke<NetworkMonitorSnapshot>("network_monitor_run_once", {
+        mode: monitorMode,
+        proxyProfileId: monitorMode === "socks5" ? monitorProxyProfileId : null
+      });
+      setMonitorSnapshot(snapshot);
+      setMonitorMessage("Разовая проверка завершена. Результаты сохранены локально.");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    } finally {
+      setMonitorBusy(false);
+    }
+  }
+
+  async function setMonitorTargetEnabled(target: MonitorTarget, enabled: boolean) {
+    try {
+      const targets = await invoke<MonitorTarget[]>("network_monitor_set_target_enabled", { targetId: target.id, enabled });
+      setMonitorSnapshot(previous => previous ? { ...previous, targets } : previous);
+    } catch (error) {
+      setMonitorMessage(String(error));
+    }
+  }
+
+  async function addMonitorTarget() {
+    if (!monitorNewTargetAddress.trim()) {
+      setMonitorMessage("Укажи HTTPS-домен или URL.");
+      return;
+    }
+    setMonitorBusy(true);
+    try {
+      const targets = await invoke<MonitorTarget[]>("network_monitor_add_target", {
+        name: monitorNewTargetName,
+        address: monitorNewTargetAddress
+      });
+      setMonitorSnapshot(previous => previous ? { ...previous, targets } : previous);
+      setMonitorNewTargetName("");
+      setMonitorNewTargetAddress("");
+      setMonitorMessage("Цель добавлена в локальный список мониторинга.");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    } finally {
+      setMonitorBusy(false);
+    }
+  }
+
+  async function removeMonitorTarget(target: MonitorTarget) {
+    try {
+      const targets = await invoke<MonitorTarget[]>("network_monitor_remove_target", { targetId: target.id });
+      setMonitorSnapshot(previous => previous ? { ...previous, targets } : previous);
+      setMonitorMessage("Пользовательская цель удалена.");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    }
+  }
+
+  async function exportNetworkMonitor() {
+    setMonitorExporting(true);
+    setMonitorExportResult(null);
+    try {
+      const result = await invoke<MonitorExportResult>("network_monitor_export", {
+        format: monitorExportFormat,
+        periodDays: monitorExportDays
+      });
+      setMonitorExportResult(result);
+      setMonitorMessage("Экспорт создан: " + result.records + " записей.");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    } finally {
+      setMonitorExporting(false);
+    }
+  }
+
+  async function openMonitorExports() {
+    try {
+      await invoke("network_monitor_open_exports");
+    } catch (error) {
+      setMonitorMessage(String(error));
+    }
+  }
+
+  useEffect(() => {
+    if (section !== "network-monitor") return;
+    let disposed = false;
+    let unlistenUpdate: (() => void) | undefined;
+    let unlistenError: (() => void) | undefined;
+    void loadNetworkMonitor();
+    void loadProfiles();
+    void listen<NetworkMonitorSnapshot>("network-monitor-update", event => {
+      if (!disposed) setMonitorSnapshot(event.payload);
+    }).then(stop => {
+      if (disposed) stop();
+      else unlistenUpdate = stop;
+    });
+    void listen<string>("network-monitor-error", event => {
+      if (!disposed) setMonitorMessage(event.payload);
+    }).then(stop => {
+      if (disposed) stop();
+      else unlistenError = stop;
+    });
+    return () => {
+      disposed = true;
+      unlistenUpdate?.();
+      unlistenError?.();
+    };
+  }, [section]);
+
   useEffect(() => {
     let unlisten: (() => void) | undefined;
     let disposed = false;
@@ -713,6 +886,8 @@ function App() {
 
   const title = nav.find(item => item.id === section)?.label ??
     (section === "settings" ? "Настройки" : section === "account" ? "RNMD ID" : "О программе");
+  const socksProfiles = useMemo(() => profiles.profiles.filter(profile => profile.protocol.toLowerCase().includes("socks")), [profiles]);
+  const monitorResultMap = useMemo(() => new Map((monitorSnapshot?.results ?? []).map(result => [result.target_id, result])), [monitorSnapshot]);
   const filteredProxies = useMemo(() => {
     if (!catalog) return [];
     const term = search.trim().toLowerCase();
@@ -1078,25 +1253,6 @@ function App() {
           </>}
         </> : section === "diagnostics" ? <>
           <div className="page-heading"><div><div className="eyebrow">NETWORK & TELEGRAM DC</div><h1>Диагностика</h1><p>Проверка HTTPS/TLS доменов Telegram, Cloudflare и TCP-портов DC1–DC5.</p></div><button className="button primary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>{diagnosticsRunning ? <LoaderCircle size={14} className="spin"/> : <Activity size={14}/>}Запустить диагностику</button></div>
-          <section className="panel">
-            <div className="panel-heading">
-              <div><h3>TGU DPI · технический PoC</h3><p>Проверка WinDivert и окружения. Этот тест не запускает фильтрацию и не меняет сетевые настройки.</p></div>
-              <button className="button secondary" disabled={dpiProbeLoading} onClick={() => void runDpiProbe()}>{dpiProbeLoading ? <LoaderCircle size={14} className="spin"/> : <ShieldCheck size={14}/>}Проверить DPI</button>
-            </div>
-            {dpiProbe ? <>
-              <div className="catalog-summary">
-                <div><span>ПЛАТФОРМА</span><strong>{dpiProbe.platform}</strong></div>
-                <div><span>СТАТУС</span><strong>{dpiProbe.status}</strong></div>
-                <div><span>ADMIN</span><strong>{dpiProbe.elevated ? "Да" : "Нет"}</strong></div>
-                <div><span>ПЕРЕХВАТ</span><strong>{dpiProbe.runtime_started ? "Активен" : "Не запускался"}</strong></div>
-              </div>
-              <div className="diagnostic-row"><span className={dpiProbe.winws2_found ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>winws2.exe</b><small>{dpiProbe.winws2_found ? "Найден" : "Не найден"}</small></div></div>
-              <div className="diagnostic-row"><span className={dpiProbe.windivert_dll_found ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>WinDivert.dll</b><small>{dpiProbe.windivert_dll_found ? "Найдена" : "Не найдена"}</small></div></div>
-              <div className="diagnostic-row"><span className={dpiProbe.windivert_driver_found ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>WinDivert64.sys</b><small>{dpiProbe.windivert_driver_found ? "Найден" : "Не найден"}</small></div></div>
-              <div className="diagnostic-row"><span className={dpiProbe.cygwin_runtime_found ? "diagnostic-dot success" : "diagnostic-dot"}/><div><b>cygwin1.dll</b><small>{dpiProbe.cygwin_runtime_found ? "Найдена" : "Не найдена"}</small></div></div>
-              <div className="panel-footer"><span>{dpiProbe.message} Папка проверки: {dpiProbe.resource_directory || "—"}</span></div>
-            </> : <div className="empty-state"><span>Проверка ещё не запускалась.</span></div>}
-          </section>
           {diagnostics && <>
             <div className="catalog-summary">
               <div><span>TELEGRAM / HTTPS</span><strong>{diagnostics.network_successes} / {diagnostics.network_total}</strong></div>
@@ -1115,6 +1271,102 @@ function App() {
             </section>
           </>}
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
+        </> : section === "network-monitor" ? <>
+          <div className="page-heading">
+            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Монитор сети</h1><p>Автономная проверка YouTube, Discord, Telegram и контрольных ресурсов каждые 10 секунд.</p></div>
+            <button className="icon-button" title="Обновить результаты" disabled={monitorLoading} onClick={() => void loadNetworkMonitor()}><RefreshCw size={17} className={monitorLoading ? "spin" : ""}/></button>
+          </div>
+          <section className="panel monitor-control-panel">
+            <div className="monitor-control-top">
+              <div className="monitor-mode-switch" role="group" aria-label="Режим мониторинга">
+                <button type="button" className={monitorMode === "direct" ? "active" : ""} disabled={monitorSnapshot?.running || monitorBusy} onClick={() => setMonitorMode("direct")}>Direct</button>
+                <button type="button" className={monitorMode === "socks5" ? "active" : ""} disabled={monitorSnapshot?.running || monitorBusy} onClick={() => setMonitorMode("socks5")}>SOCKS5 Proxy</button>
+              </div>
+              <div className="monitor-actions">
+                {monitorMode === "socks5" && <select className="monitor-select" value={monitorProxyProfileId} onChange={event => setMonitorProxyProfileId(event.target.value)} disabled={monitorSnapshot?.running || monitorBusy}>
+                  <option value="">Выбери SOCKS5-профиль</option>
+                  {socksProfiles.map(profile => <option key={profile.id} value={profile.id}>{profile.name} · {profile.host}:{profile.port}</option>)}
+                </select>}
+                {monitorSnapshot?.running
+                  ? <button className="button secondary" disabled={monitorBusy} onClick={() => void stopNetworkMonitor()}><Power size={14}/>{monitorBusy ? "Остановка…" : "Остановить"}</button>
+                  : <button className="button primary" disabled={monitorBusy || (monitorMode === "socks5" && !monitorProxyProfileId)} onClick={() => void startNetworkMonitor()}><Power size={14}/>{monitorBusy ? "Запуск…" : "Запустить мониторинг"}</button>}
+                <button className="button secondary" disabled={monitorBusy || (monitorMode === "socks5" && !monitorProxyProfileId)} onClick={() => void runNetworkMonitorOnce()}><RefreshCw size={14} className={monitorBusy ? "spin" : ""}/>Проверить сейчас</button>
+              </div>
+            </div>
+            <div className="monitor-mode-note">
+              {monitorMode === "direct"
+                ? "Direct: DNS, ICMP, TCP, TLS и HTTPS проверяются напрямую через Windows."
+                : "SOCKS5: DNS выполняется локально, затем TCP/TLS/HTTPS проверяются через выбранный SOCKS5-профиль. ICMP через прокси недоступен."}
+            </div>
+            {monitorMode === "socks5" && socksProfiles.length === 0 && <div className="monitor-warning">Сохранённых SOCKS5-профилей нет. Добавь SOCKS5 в разделе «Мои прокси». Локальный MTProto endpoint TGU предназначен для Telegram и не является универсальным прокси для сайтов.</div>}
+          </section>
+          {monitorMessage && <div className="monitor-message" role="status">{monitorMessage}</div>}
+          <div className="catalog-summary monitor-summary">
+            <div><span>СОСТОЯНИЕ</span><strong>{monitorSnapshot?.running ? "Активен" : "Остановлен"}</strong></div>
+            <div><span>ЦЕЛЕЙ В МОНИТОРИНГЕ</span><strong>{monitorSnapshot?.targets.filter(target => target.enabled).length ?? "—"}</strong></div>
+            <div><span>ONLINE / DEGRADED</span><strong>{monitorSnapshot ? monitorSnapshot.results.filter(result => result.overall_status === "ONLINE" || result.overall_status === "DEGRADED").length : "—"}</strong></div>
+            <div><span>ПОСЛЕДНИЙ ЦИКЛ</span><strong>{monitorSnapshot?.last_cycle_ms ? new Date(monitorSnapshot.last_cycle_ms).toLocaleTimeString("ru-RU") : "—"}</strong></div>
+          </div>
+          <section className="panel monitor-target-panel">
+            <div className="panel-heading"><div><h3>Цели мониторинга</h3><p>{monitorSnapshot?.interval_seconds ?? 10} секунд · YouTube, Discord, Telegram, контрольные и пользовательские ресурсы</p></div><span className={monitorSnapshot?.running ? "state-pill on" : "state-pill"}>{monitorSnapshot?.running ? "RUNNING" : "STOPPED"}</span></div>
+            {monitorLoading && !monitorSnapshot ? <div className="empty-state"><LoaderCircle size={20} className="spin"/><b>Загружаю список целей</b></div> :
+              !monitorSnapshot?.targets.length ? <div className="empty-state"><b>Цели не найдены</b><span>Обнови список мониторинга.</span></div> :
+              <div className="monitor-target-grid">{monitorSnapshot.targets.map(target => {
+                const result = monitorResultMap.get(target.id);
+                const state = result?.overall_status ?? "UNKNOWN";
+                const statusClass = state === "ONLINE" ? "online" : state === "DEGRADED" ? "degraded" : state === "UNKNOWN" ? "unknown" : "failed";
+                const stageValue = (stage?: MonitorStage) => !stage ? "—" : stage.elapsed_ms != null ? String(stage.elapsed_ms) + " мс" : stage.status === "skipped" || stage.status === "unsupported" ? "—" : stage.status.toUpperCase();
+                return <article className={"monitor-target-card " + (!target.enabled ? "disabled" : "")} key={target.id}>
+                  <div className="monitor-target-head">
+                    <div className="monitor-target-name"><span className={"monitor-dot " + statusClass}/><div><b>{target.name}</b><small>{target.host}{target.port !== 443 ? ":" + target.port : ""}</small></div></div>
+                    <span className={"monitor-status-pill " + statusClass}>{state === "ONLINE" ? "ONLINE" : state === "DEGRADED" ? "DEGRADED" : state === "UNKNOWN" ? "ОЖИДАНИЕ" : state}</span>
+                  </div>
+                  <div className="monitor-target-meta"><span>{target.group_name}</span><span>{result ? new Date(result.checked_at_ms).toLocaleTimeString("ru-RU") : "Ещё не проверялся"}</span></div>
+                  <div className="monitor-stage-grid">
+                    <div><span>DNS</span><b>{stageValue(result?.dns)}</b></div>
+                    <div><span>TCP</span><b>{stageValue(result?.tcp)}</b></div>
+                    <div><span>TLS</span><b>{stageValue(result?.tls)}</b></div>
+                    <div><span>HTTPS</span><b>{result?.http_status ? "HTTP " + result.http_status : stageValue(result?.http)}</b></div>
+                    <div><span>ICMP</span><b>{stageValue(result?.icmp)}</b></div>
+                  </div>
+                  {result && <details className="monitor-details">
+                    <summary>Подробные результаты</summary>
+                    <div className="monitor-detail-list">
+                      <div><b>DNS</b><span>{result.dns.detail}</span></div>
+                      <div><b>TCP</b><span>{result.tcp.detail}</span></div>
+                      {monitorMode === "socks5" && <div><b>SOCKS5</b><span>{result.proxy_connect.detail}</span></div>}
+                      <div><b>TLS</b><span>{result.tls.detail}</span></div>
+                      <div><b>HTTPS</b><span>{result.http.detail}</span></div>
+                      <div><b>ICMP</b><span>{result.icmp.detail}</span></div>
+                      {result.resolved_ip && <div><b>IP</b><span>{result.resolved_ip} · {result.ip_family}</span></div>}
+                      {result.proxy_profile_name && <div><b>Профиль</b><span>{result.proxy_profile_name}</span></div>}
+                    </div>
+                  </details>}
+                  <div className="monitor-target-actions">
+                    <label><input type="checkbox" checked={target.enabled} onChange={event => void setMonitorTargetEnabled(target, event.target.checked)}/>В мониторинге</label>
+                    {!target.built_in && <button type="button" className="text-button danger" onClick={() => void removeMonitorTarget(target)}><Trash2 size={13}/>Удалить</button>}
+                  </div>
+                </article>;
+              })}</div>}
+          </section>
+          <section className="panel monitor-add-panel">
+            <div className="panel-heading"><div><h3>Добавить ресурс</h3><p>Можно указать домен или полный HTTPS URL. Локальные и частные адреса запрещены.</p></div><Plus size={17}/></div>
+            <div className="monitor-add-form">
+              <label className="form-field"><span>НАЗВАНИЕ</span><input value={monitorNewTargetName} onChange={event => setMonitorNewTargetName(event.target.value)} placeholder="Например, GitHub"/></label>
+              <label className="form-field"><span>ДОМЕН / HTTPS URL</span><input value={monitorNewTargetAddress} onChange={event => setMonitorNewTargetAddress(event.target.value)} placeholder="https://github.com"/></label>
+              <button className="button secondary" disabled={monitorBusy || !monitorNewTargetAddress.trim()} onClick={() => void addMonitorTarget()}><Plus size={14}/>Добавить</button>
+            </div>
+          </section>
+          <section className="panel monitor-export-panel">
+            <div className="panel-heading"><div><h3>Локальная история и экспорт</h3><p>SQLite · хранение 30 дней · без отправки измерений на сервер</p></div><Download size={17}/></div>
+            <div className="monitor-export-controls">
+              <label className="form-field"><span>ФОРМАТ</span><select value={monitorExportFormat} onChange={event => setMonitorExportFormat(event.target.value as "csv" | "json" | "zip")}><option value="csv">CSV</option><option value="json">JSON</option><option value="zip">ZIP · CSV + JSON + summary</option></select></label>
+              <label className="form-field"><span>ПЕРИОД</span><select value={monitorExportDays} onChange={event => setMonitorExportDays(Number(event.target.value))}><option value={1}>Последние 24 часа</option><option value={7}>Последние 7 дней</option><option value={30}>Последние 30 дней</option></select></label>
+              <button className="button primary" disabled={monitorExporting} onClick={() => void exportNetworkMonitor()}>{monitorExporting ? <LoaderCircle size={14} className="spin"/> : <Download size={14}/>}Экспортировать</button>
+              <button className="button secondary" onClick={() => void openMonitorExports()}>Открыть папку</button>
+            </div>
+            {monitorExportResult && <div className="monitor-export-result"><b>{monitorExportResult.records} записей · {monitorExportResult.format.toUpperCase()}</b><code>{monitorExportResult.path}</code></div>}
+          </section>
         </> : section === "account" ? <>
           <div className="page-heading"><div><div className="eyebrow">RNMDTEAM / IDENTITY</div><h1>RNMD ID</h1><p>Единая учётная запись TGU для Android и Windows. Вход через Telegram.</p></div>
             <button type="button" className="icon-button" title="Обновить профиль" disabled={rnmdBusy || rnmdLoading} onClick={() => void reloadRnmd()}><RefreshCw size={17} className={rnmdLoading ? "spin" : ""}/></button></div>
