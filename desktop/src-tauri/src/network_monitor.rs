@@ -192,5 +192,10 @@ pub fn network_monitor_start(
 pub fn network_monitor_stop(state: State<'_, NetworkMonitorState>) -> NetworkMonitorView {
     state.shared.running.store(false, Ordering::SeqCst);
     state.shared.generation.fetch_add(1, Ordering::SeqCst);
+    if let Ok(mut task) = state.shared.task.lock() {
+        if let Some(task) = task.take() {
+            task.abort();
+        }
+    }
     view(&state.shared)
 }
