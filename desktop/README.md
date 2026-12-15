@@ -1,4 +1,4 @@
-# TGU Desktop 0.4.7
+# TGU Desktop 0.4.8
 
 Windows desktop client for Telegram connectivity and optional system-wide DPI strategies.
 
@@ -21,7 +21,7 @@ The **DPI** page replaces the former driver-check, TLS Lab and Packet Lab screen
 - The button performs an automatic scan of the 15 pinned Flowseal 2.0.0 profiles.
 - Before scanning, TGU checks `example.com`, YouTube and Discord directly. If both target sites already respond, DPI remains off.
 - Each profile is started separately and checked against the same targets. A profile is eligible only when the control site responds and the number of reachable target sites improves over the direct baseline.
-- TGU selects the profile with the most successful targets; ties are resolved by lower combined response time. The selected profile remains active until DPI is switched off.
+- The first eligible profile stays active immediately. Remaining profiles are evaluated sequentially in the background, with a five-second interval while the best known profile is active. Each test can briefly disrupt existing connections; the winner is restored after each unsuccessful test. More successful targets win, with lower combined response time breaking ties. Users can stop optimization and retain the current winner or switch DPI off.
 - If no profile improves connectivity, TGU leaves DPI disabled and reports that no winner was found.
 - HTTP 2xx/3xx responses are only connectivity signals. They do not prove video playback, Discord voice or game compatibility.
 
@@ -31,7 +31,7 @@ Flowseal uses WinDivert and applies packet filtering at the Windows network leve
 
 The Windows executable requests administrator privileges in its embedded manifest. Windows displays a UAC confirmation whenever TGU Desktop is launched. The installer places the executable in `%ProgramFiles%\\TGU Desktop`; the per-user Flowseal catalog and app data remain under `%APPDATA%\\com.rnmdteam.tgu.desktop`. This keeps the elevated executable in a protected directory while preserving the per-user strategy folder.
 
-The branded installer always includes the pinned Flowseal component and requires no downloads during setup. Before upgrading from an old per-user installation at `%LOCALAPPDATA%\\Programs\\TGU Desktop`, uninstall that version manually through Windows Settings. The installer never executes a legacy user-writable uninstaller with elevated rights.
+The custom borderless Windows setup (with an embedded silent Inno Setup installation engine) always includes the pinned Flowseal component and requires no downloads during setup. Before upgrading from an old per-user installation at `%LOCALAPPDATA%\\Programs\\TGU Desktop`, uninstall that version manually through Windows Settings. The installer never executes a legacy user-writable uninstaller with elevated rights.
 
 ## Development
 

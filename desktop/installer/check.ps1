@@ -11,7 +11,15 @@ foreach ($f in $bundle.files.PSObject.Properties) {
 }
 & $compiler 'installer\TGU.iss'
 if ($LASTEXITCODE) { throw 'Installer compilation failed' }
-$setup = (Resolve-Path 'installer\out\TGU-Desktop-0.4.7-Setup-x64.exe').Path
+$payload = (Resolve-Path 'installer\out\TGU-Desktop-Payload-x64.exe').Path
+$csc = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+if (!(Test-Path $csc)) { throw '.NET Framework C# compiler not found' }
+$setup = Join-Path (Split-Path $payload) 'TGU-Desktop-0.4.8-Setup-x64.exe'
+$manifest = (Resolve-Path 'src-tauri\windows\app.manifest').Path
+$icon = (Resolve-Path 'src-tauri\icons\icon.ico').Path
+$source = (Resolve-Path 'installer\Setup.cs').Path
+& $csc /nologo /target:winexe /platform:x64 /optimize+ /codepage:65001 /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll "/win32manifest:$manifest" "/win32icon:$icon" "/resource:$payload,TguPayload" "/resource:$icon,TguIcon" "/out:$setup" $source
+if ($LASTEXITCODE -or !(Test-Path $setup)) { throw 'Custom installer compilation failed' }
 $root = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'com.rnmdteam.tgu.desktop'
 $bin = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TGU Desktop'
 $packet = Join-Path $root 'dpi\flowseal-2.0.0'
@@ -20,7 +28,7 @@ function Invoke-SetupCheck([string]$File, [string]$Label) {
     $log = Join-Path $env:RUNNER_TEMP "$Label.log"
     $proc = Start-Process -FilePath $File -ArgumentList "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /LOG=`"$log`"" -PassThru -Wait
     if ($proc.ExitCode -ne 0) {
-        Get-Content $log -Tail 30
+        if (Test-Path $log) { Get-Content $log -Tail 30 }
         throw "$Label failed with exit code $($proc.ExitCode)"
     }
 }

@@ -131,7 +131,7 @@ function DpiIcon({ size = 24, className }: { size?: number; className?: string }
 function App() {
   const [section, setSection] = useState<Section>("overview");
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.7");
+  const [appVersion, setAppVersion] = useState("0.4.8");
   const [rnmdAccount, setRnmdAccount] = useState<RnmdAccount | null>(null);
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [reference, setReference] = useState<ReferenceStatus | null>(null);
@@ -139,7 +139,10 @@ function App() {
   const [dpiError, setDpiError] = useState<string | null>(null);
   const [dpiProgress, setDpiProgress] = useState<{ current: number; total: number; label: string } | null>(null);
   const [dpiSummary, setDpiSummary] = useState("");
-  const dpiCancelRef = useRef(false);
+  const dpiRequest = useRef<"run" | "keep" | "stop">("run");
+  const dpiTask = useRef(false);
+  const [dpiWinner, setDpiWinner] = useState<string | null>(null);
+  const [dpiStopping, setDpiStopping] = useState(false);
   const flowsealProfiles = reference?.profiles.filter(profile => profile.id.startsWith("flowseal-")) ?? [];
 
   useEffect(() => {
@@ -157,86 +160,149 @@ function App() {
   }, [section]);
 
   async function toggleDpi() {
+    // One coordinator owns all start/stop transitions, including cancellation.
+    if (dpiTask.current) {
+      dpiRequest.current = "stop";
+      setDpiStopping(true);
+      return;
+    }
+    dpiTask.current = true;
+    dpiRequest.current = "run";
     setDpiBusy(true);
+    setDpiStopping(false);
     setDpiError(null);
     setDpiSummary("");
     setDpiProgress(null);
-    dpiCancelRef.current = false;
+    setDpiWinner(null);
+    let activeId: string | null = null;
+    type Score = { id: string; label: string; successes: number; latency: number };
+    let best: Score | null = null;
+    const intent = () => dpiRequest.current;
+    const pause = async (ms: number) => {
+      for (let elapsed = 0; elapsed < ms && intent() === "run"; elapsed += 200) {
+        await new Promise(resolve => window.setTimeout(resolve, Math.min(200, ms - elapsed)));
+      }
+    };
+    const stop = async () => {
+      const current = await invoke<ReferenceStatus>("dpi_reference_stop");
+      setReference(current);
+      activeId = null;
+      if (current.active) throw new Error("Не удалось остановить DPI.");
+    };
+    const activate = async (id: string) => {
+      if (intent() === "stop") return;
+      const current = await invoke<ReferenceStatus>("dpi_reference_status");
+      if (current.active && current.strategy === id) {
+        activeId = id;
+        setReference(current);
+        return;
+      }
+      if (current.active) await stop();
+      if (intent() === "stop") return;
+      const next = await invoke<ReferenceStatus>("dpi_reference_start", { strategy: id });
+      setReference(next);
+      activeId = next.active ? id : null;
+      if (!next.active) throw new Error(next.message || "Не удалось запустить DPI.");
+      if (intent() === "stop") await stop();
+    };
     try {
       const current = await invoke<ReferenceStatus>("dpi_reference_status");
       setReference(current);
+      activeId = current.active ? current.strategy : null;
       if (current.active) {
-        setReference(await invoke<ReferenceStatus>("dpi_reference_stop"));
+        await stop();
         setDpiSummary("DPI выключен.");
         return;
       }
       const candidates = current.profiles.filter(profile => profile.id.startsWith("flowseal-"));
-      if (!current.available || candidates.length === 0) {
-        throw new Error("Компонент DPI не найден. Переустанови TGU Desktop.");
-      }
+      if (!current.available || candidates.length === 0) throw new Error("Компонент DPI не найден. Переустанови TGU Desktop.");
       const reachable = (check?: HttpsCheck) => {
         const status = check?.http_status;
         return status !== null && status !== undefined && status >= 200 && status < 400;
       };
       const baseline = await invoke<HttpsCheck[]>("dpi_reference_check");
-      const baselineControl = baseline.find(check => check.name === "Control");
-      if (!reachable(baselineControl)) throw new Error("Контрольный сайт example.com недоступен. Проверь интернет-соединение и повтори подбор DPI.");
-      const baselineTargets = baseline.filter(check => check.name !== "Control" && reachable(check)).length;
-      if (baselineTargets === 2) {
-        setDpiSummary("YouTube и Discord уже отвечают напрямую. Обход DPI не требуется.");
+      if (intent() !== "run") return;
+      if (!reachable(baseline.find(check => check.name === "Control"))) throw new Error("Контрольный сайт недоступен. Проверь интернет-соединение.");
+      const baselineNames = new Set(baseline.filter(check => check.name !== "Control" && reachable(check)).map(check => check.name));
+      if (baselineNames.size === 2) {
+        setDpiSummary("YouTube и Discord уже отвечают напрямую.");
         return;
       }
-      let best: { id: string; label: string; successes: number; latency: number } | null = null;
       let lastFailure = "";
-      for (let index = 0; index < candidates.length; index++) {
-        if (dpiCancelRef.current) break;
+      for (let index = 0; index < candidates.length && intent() === "run"; index++) {
         const candidate = candidates[index];
+        // Give the user a usable connection before the next system-wide trial.
+        if (best) await pause(5000);
+        if (intent() !== "run") break;
         setDpiProgress({ current: index + 1, total: candidates.length, label: candidate.label });
-        let started = false;
-        let stopError = "";
         try {
-          setReference(await invoke<ReferenceStatus>("dpi_reference_start", { strategy: candidate.id }));
-          started = true;
-          await new Promise(resolve => window.setTimeout(resolve, 900));
-          if (!dpiCancelRef.current) {
-            const checks = await invoke<HttpsCheck[]>("dpi_reference_check");
-            const control = checks.find(check => check.name === "Control");
-            const targets = checks.filter(check => check.name !== "Control");
-            const successes = targets.filter(reachable).length;
-            const latency = targets.filter(reachable).reduce((sum, check) => sum + check.elapsed_ms, 0);
-            if (reachable(control) && successes > baselineTargets) {
-              if (!best || successes > best.successes || (successes === best.successes && latency < best.latency)) best = { id: candidate.id, label: candidate.label, successes, latency };
-            }
+          await activate(candidate.id);
+          if (intent() !== "run") break;
+          const checks = await invoke<HttpsCheck[]>("dpi_reference_check");
+          if (intent() !== "run") break;
+          const running = await invoke<ReferenceStatus>("dpi_reference_status");
+          setReference(running);
+          const targets = checks.filter(check => check.name !== "Control" && reachable(check));
+          const names = new Set(targets.map(check => check.name));
+          const successes = names.size;
+          const latency = targets.reduce((sum, check) => sum + check.elapsed_ms, 0);
+          const eligible = running.active && running.strategy === candidate.id
+            && reachable(checks.find(check => check.name === "Control"))
+            && successes > baselineNames.size && [...baselineNames].every(name => names.has(name));
+          if (eligible && (!best || successes > best.successes || (successes === best.successes && latency < best.latency))) {
+            best = { id: candidate.id, label: candidate.label, successes, latency };
+            setDpiWinner(best.label);
+            setDpiSummary("Стратегия: " + best.label);
           }
         } catch (error) {
           lastFailure = String(error);
-        } finally {
-          if (started) {
-            try { setReference(await invoke<ReferenceStatus>("dpi_reference_stop")); }
-            catch (error) { stopError = String(error); }
-          }
         }
-        if (stopError) throw new Error("Не удалось остановить тестовую стратегию DPI: " + stopError);
+        // Never run overlapping WinDivert profiles. Restore the winner after
+        // every unsuccessful trial; the next candidate runs separately.
+        if (intent() === "stop") break;
+        if (best) await activate(best.id);
+        else if (activeId !== null) await stop();
       }
-      if (dpiCancelRef.current) {
-        setDpiSummary("Автоподбор отменён. DPI выключен.");
+      if (intent() === "stop") {
+        await stop();
+        setDpiSummary("DPI выключен.");
         return;
       }
-      if (!best) throw new Error("Не найден Flowseal-профиль, который улучшает доступность YouTube или Discord по сравнению с прямым подключением." + (lastFailure ? " Последняя ошибка: " + lastFailure : ""));
-      setReference(await invoke<ReferenceStatus>("dpi_reference_start", { strategy: best.id }));
-      setDpiSummary("Автоподбор завершён: " + best.label + ". Ответы YouTube / Discord: " + best.successes + "/2. Суммарная задержка: " + best.latency + " мс.");
+      if (!best) {
+        await stop();
+        if (intent() === "keep") return;
+        throw new Error("Рабочая стратегия не найдена." + (lastFailure ? " " + lastFailure : ""));
+      }
+      await activate(best.id);
+      if (intent() === "stop") {
+        await stop();
+        setDpiSummary("DPI выключен.");
+      } else {
+        setDpiSummary("Стратегия: " + best.label);
+      }
     } catch (error) {
+      // Fail closed rather than leave an unverified candidate running.
+      try { await stop(); } catch (stopError) { setDpiError(String(error) + " · " + String(stopError)); return; }
       setDpiError(String(error));
     } finally {
+      dpiTask.current = false;
       setDpiBusy(false);
+      setDpiStopping(false);
       setDpiProgress(null);
+      setDpiWinner(null);
     }
   }
 
-  function cancelDpiAuto() { dpiCancelRef.current = true; }
+  function cancelDpiAuto() {
+    dpiRequest.current = dpiWinner ? "keep" : "stop";
+    if (!dpiWinner) setDpiStopping(true);
+  }
 
   useEffect(() => {
-    if (!rnmdAccount?.has_tgu_plus && section === "dpi") setSection("overview");
+    if (!rnmdAccount?.has_tgu_plus) {
+      if (dpiTask.current) dpiRequest.current = "stop";
+      if (section === "dpi") setSection("overview");
+    }
   }, [rnmdAccount?.has_tgu_plus, section]);
   const [rnmdLoading, setRnmdLoading] = useState(true);
   const [rnmdError, setRnmdError] = useState<string | null>(null);
@@ -285,6 +351,7 @@ function App() {
   }
 
   async function loginRnmd() {
+    if (dpiTask.current) dpiRequest.current = "stop";
     setRnmdBusy(true);
     setRnmdError(null);
     try {
@@ -298,6 +365,7 @@ function App() {
   }
 
   async function logoutRnmd() {
+    if (dpiTask.current) dpiRequest.current = "stop";
     setRnmdBusy(true);
     try {
       await invoke("rnmd_logout");
@@ -493,15 +561,15 @@ function App() {
           <section className="direct-card">
             <div className="direct-heading">
               <div className="status-main">
-                <div className={reference?.active && !dpiBusy ? "direct-symbol on" : "direct-symbol"}><DpiIcon size={29}/></div>
+                <div className={reference?.active && (!dpiBusy || dpiWinner) && !dpiStopping ? "direct-symbol on" : "direct-symbol"}><DpiIcon size={29}/></div>
                 <div>
-                  <h2>{dpiBusy ? "Подбираем стратегию DPI" : reference?.active ? "DPI включён" : "DPI выключен"}</h2>
-                  <p>{dpiBusy && dpiProgress ? "Проверка " + dpiProgress.current + "/" + dpiProgress.total + " · " + dpiProgress.label : reference?.active ? "Стратегия: " + (flowsealProfiles.find(profile => profile.id === reference.strategy)?.label ?? reference.strategy ?? "Flowseal") : "Автоподбор под текущую сеть"}</p>
+                  <h2>{dpiStopping ? "Останавливаем DPI" : dpiBusy && !dpiWinner ? "Подбираем стратегию DPI" : reference?.active ? "DPI включён" : dpiBusy && dpiWinner ? "Переключаем DPI" : "DPI выключен"}</h2>
+                  <p>{dpiWinner && dpiBusy ? "Фоновый подбор · " + dpiWinner : dpiBusy && dpiProgress ? "Проверка " + dpiProgress.current + "/" + dpiProgress.total + " · " + dpiProgress.label : reference?.active ? "Стратегия: " + (flowsealProfiles.find(profile => profile.id === reference.strategy)?.label ?? reference.strategy ?? "Flowseal") : "Автоподбор под текущую сеть"}</p>
                 </div>
               </div>
-              <button className={reference?.active && !dpiBusy ? "button secondary" : "button primary"} disabled={dpiBusy || !rnmdAccount?.has_tgu_plus || (!reference?.active && (!reference?.available || flowsealProfiles.length === 0))} onClick={() => void toggleDpi()}><DpiIcon size={16}/>{dpiBusy ? "Подбор…" : reference?.active ? "Выключить" : "Включить"}</button>
+              <button className={reference?.active || dpiBusy ? "button secondary" : "button primary"} disabled={dpiStopping || !rnmdAccount?.has_tgu_plus || (!dpiBusy && !reference?.active && (!reference?.available || flowsealProfiles.length === 0))} onClick={() => void toggleDpi()}><DpiIcon size={16}/>{dpiStopping ? "Остановка…" : dpiBusy || reference?.active ? "Выключить" : "Включить"}</button>
             </div>
-            {dpiProgress && <div className="panel-footer"><span>Проверено стратегий: {dpiProgress.current - 1} из {dpiProgress.total}</span><button type="button" className="button secondary" onClick={cancelDpiAuto}>Отменить подбор</button></div>}
+            {dpiProgress && <div className="panel-footer"><span>{dpiWinner ? "Оптимизация" : "Подбор"} · {dpiProgress.current}/{dpiProgress.total}</span><button type="button" className="button secondary" disabled={dpiStopping} onClick={cancelDpiAuto}>{dpiWinner ? "Оставить текущую" : "Отменить подбор"}</button></div>}
             {dpiSummary && <p role="status">{dpiSummary}</p>}
             {dpiError && <p role="alert">{dpiError}</p>}
             {reference && (!reference.available || flowsealProfiles.length === 0) && <div className="proxy-unsupported">Компонент DPI недоступен. Переустанови TGU Desktop.</div>}

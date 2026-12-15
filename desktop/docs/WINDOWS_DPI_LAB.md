@@ -1,10 +1,10 @@
-# TGU Desktop — DPI (0.4.7)
+# TGU Desktop — DPI (0.4.8)
 
 The DPI page is a single on/off control backed by the pinned Flowseal 2.0.0 strategy catalog. The former driver-check and local TLS Lab screens are no longer part of the Desktop interface.
 
 ## Install and permissions
 
-1. Run `TGU-Desktop-0.4.7-Setup-x64.exe`.
+1. Run `TGU-Desktop-0.4.8-Setup-x64.exe`.
 2. The installer places the application in `%ProgramFiles%\\TGU Desktop` and keeps the strategy catalog in `%APPDATA%\\com.rnmdteam.tgu.desktop\\dpi\\flowseal-2.0.0`.
 3. DPI and all its components are included and installed automatically; no component selection or download is needed.
 4. TGU Desktop requests administrator privileges through its Windows application manifest. Windows shows a UAC confirmation on every launch; if it is declined, the application does not start elevated.
@@ -16,8 +16,8 @@ If upgrading from the old per-user application at `%LOCALAPPDATA%\\Programs\\TGU
 1. Open **DPI** and press **Включить**.
 2. TGU first checks `example.com`, `www.youtube.com` and `discord.com` without a Flowseal profile. If both target sites already return an HTTP 2xx/3xx response, DPI is not needed and remains off.
 3. Otherwise, TGU starts each installed Flowseal profile one at a time and repeats the same HTTPS checks. A profile is considered only when the control site responds and it improves the number of reachable target sites compared with the direct baseline.
-4. TGU chooses the profile that makes the most target sites reachable. If several profiles tie, it chooses the one with the lower combined response time.
-5. The selected profile remains active. Press **Выключить** to stop it. The interface shows the current strategy and scan progress; **Отменить подбор** stops the scan after the current HTTPS check finishes.
+4. TGU keeps the first profile that improves the baseline without losing previously reachable targets, then checks remaining profiles sequentially in the background. More reachable targets win; lower combined response time breaks ties. The best known profile is restored after each unsuccessful test. Profiles are system-wide, so each switch may briefly interrupt existing connections.
+5. Press **Оставить текущую** to end optimization and retain the best profile, or **Выключить** to stop DPI entirely. Cancellation completes after the current bounded operation; the interface shows the transition.
 
 The scan is network-dependent and may take a few minutes. If no profile improves the direct baseline, TGU leaves DPI disabled. An HTTP response is not proof that a video plays, Discord voice works or a game is compatible; verify those applications separately.
 
