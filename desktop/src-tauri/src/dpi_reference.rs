@@ -1,5 +1,5 @@
-//! Optional, locally installed upstream reference engine for a bounded Windows lab.
-//! No downloading or elevation from the application; no arbitrary command arguments.
+//! Pinned Flowseal strategy runner used by the TGU Desktop DPI page.
+//! The executable requests administrator rights in its Windows manifest; this module never self-elevates.
 use serde::Serialize;
 use crate::packet_bundle::{self, Catalog};
 use std::{path::PathBuf, sync::{Arc, Mutex as StdMutex}, time::{Duration,Instant}};
@@ -145,7 +145,7 @@ mod native {
     impl Worker {
         pub fn launch(p:Profile, installed:Option<PathBuf>)->Result<Self,String>{
             let dir=WorkDir(stage_root()?.join(format!("TGU-session-{:016x}",rand::random::<u64>())));
-            fs::create_dir(&dir.0).map_err(|e| format!("Для Packet Lab запусти TGU от имени администратора. {e}"))?;
+            fs::create_dir(&dir.0).map_err(|e| format!("Для DPI запусти TGU от имени администратора. {e}"))?;
             let (cwd,params) = if let Some(source) = installed {
                 let imported_args=Catalog::stage(&source,&dir.0,p.id)?;
                 let params=if p.id.starts_with("flowseal-") {
@@ -178,7 +178,7 @@ mod native {
             command.current_dir(&cwd).env("EXEDIR",&cwd).args(params).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(errlog)).creation_flags(CREATE_NO_WINDOW);
             // Restrict inherited DLL search PATH, retain Windows and temp directories.
             if let Some(root)=std::env::var_os("SystemRoot") {command.env("PATH",PathBuf::from(root).join("System32"));}
-            let mut child=command.spawn().map_err(|e|format!("winws2: {e}. Для теста нужны права администратора."))?;
+            let mut child=command.spawn().map_err(|e|format!("winws2: {e}. Для запуска DPI нужны права администратора."))?;
             if let Err(e)=job.attach(&child){let _=child.kill();let _=child.wait();return Err(e);}
             Ok(Self{child,_job:job,dir})
         }
@@ -214,7 +214,7 @@ pub async fn dpi_reference_start(app:AppHandle,strategy:String)->Result<Referenc
     {
         let _mode=MODE_LOCK.lock().await;
         let p=profile(&strategy)?;
-        if app.state::<crate::dpi_lab::LabState>().active().await{return Err("Сначала выключи TLS Lab.".into());}
+        if app.state::<crate::dpi_lab::LabState>().active().await{return Err("Сначала останови локальный DPI-прокси.".into());}
         let state=app.state::<ReferenceState>();
         let mut r=state.0.lock().await;
         if r.as_ref().is_some_and(|r|!r.job.is_finished()){return Err("Сначала останови текущий профиль.".into());}
@@ -266,7 +266,7 @@ async fn https_check(http:reqwest::Client,name:&str,url:&str)->HttpsCheck{
 pub async fn dpi_reference_check(app:AppHandle)->Result<Vec<HttpsCheck>,String>{
     let _mode=MODE_LOCK.lock().await;
     crate::dpi_lab::authorized(&app,None).await?;
-    if app.state::<crate::dpi_lab::LabState>().active().await{return Err("Для сравнения пакетных профилей останови TLS Lab.".into());}
+    if app.state::<crate::dpi_lab::LabState>().active().await{return Err("Для автоподбора останови локальный DPI-прокси.".into());}
     let http=reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(12)).build().map_err(|e|e.to_string())?;
     let (control,yt,dc)=tokio::join!(https_check(http.clone(),"Control","https://example.com/"),https_check(http.clone(),"YouTube","https://www.youtube.com/"),https_check(http,"Discord","https://discord.com/"));
     Ok(vec![control,yt,dc])

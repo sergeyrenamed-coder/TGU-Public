@@ -6,9 +6,9 @@ if (!(Test-Path $compiler)) {
 }
 & $compiler 'installer\TGU.iss'
 if ($LASTEXITCODE) { throw 'Installer compilation failed' }
-$setup = (Resolve-Path 'installer\out\TGU-Desktop-0.4.5-Setup-x64.exe').Path
+$setup = (Resolve-Path 'installer\out\TGU-Desktop-0.4.6-Setup-x64.exe').Path
 $root = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'com.rnmdteam.tgu.desktop'
-$bin = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'Programs\TGU Desktop'
+$bin = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TGU Desktop'
 $packet = Join-Path $root 'dpi\flowseal-2.0.0'
 if ((Test-Path $root) -or (Test-Path $bin)) { throw 'Only run this test in an empty runner profile' }
 function Invoke-SetupCheck([string]$File, [string]$Label) {

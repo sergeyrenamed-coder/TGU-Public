@@ -83,43 +83,7 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-      - name: Prepare Windows DPI Lab portable archive
-        if: github.ref == 'refs/heads/feature/windows-dpi-core'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $download = Join-Path $env:RUNNER_TEMP 'WinDivert-2.2.2-A.zip'
-          $unpack = Join-Path $env:RUNNER_TEMP 'windivert-2.2.2'
-          Invoke-WebRequest -Uri 'https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip' -OutFile $download
-          Expand-Archive -Path $download -DestinationPath $unpack -Force
-          $driver = Get-ChildItem $unpack -Recurse -Filter WinDivert64.sys | Where-Object { $_.Directory.Name -eq 'x64' } | Select-Object -First 1
-          if (-not $driver) { throw 'Official x64 driver not found' }
-          $signature = Get-AuthenticodeSignature $driver.FullName
-          if ($signature.Status -ne 'Valid') { throw "WinDivert driver signature validation failed: $($signature.Status)" }
-          $dest = Join-Path (Get-Location) 'dpi-lab-portable'
-          $runtime = Join-Path $dest 'dpi/windows'
-          New-Item -ItemType Directory -Force $runtime | Out-Null
-          Copy-Item 'src-tauri/target/release/tgu-desktop.exe' $dest
-          Copy-Item $driver.FullName $runtime
-          Copy-Item (Join-Path $driver.Directory.FullName 'WinDivert.dll') $runtime
-          $licenseDir = Join-Path $dest 'licenses/WinDivert'
-          New-Item -ItemType Directory -Force $licenseDir | Out-Null
-          # Include the upstream distribution (not just the driver), license files,
-          # and source availability information with the portable lab.
-          Copy-Item $download $licenseDir
-          "WinDivert 2.2.2-A: https://github.com/basil00/WinDivert/tree/v2.2.2" | Set-Content (Join-Path $licenseDir 'SOURCE.txt')
-          Get-FileHash $download -Algorithm SHA256 | Format-List | Out-String | Set-Content (Join-Path $licenseDir 'UPSTREAM-SHA256.txt')
-          Copy-Item 'docs/WINDOWS_DPI_LAB.md' $dest
-      - name: Upload Windows DPI Lab portable folder
-        if: github.ref == 'refs/heads/feature/windows-dpi-core'
-        uses: actions/upload-artifact@v4
-        with:
-          name: TGU-Desktop-DPI-Lab-${{ github.sha }}
-          path: desktop/dpi-lab-portable/
-          if-no-files-found: error
-          retention-days: 14
-
-      - name: Build and verify per-user Windows setup
+      - name: Build and verify machine-wide Windows setup
         if: github.ref == 'refs/heads/feature/windows-dpi-core'
         shell: pwsh
         timeout-minutes: 10
@@ -130,6 +94,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TGU-Desktop-Setup-${{ github.sha }}
-          path: desktop/installer/out/TGU-Desktop-0.4.5-Setup-x64.exe
+          path: desktop/installer/out/TGU-Desktop-0.4.6-Setup-x64.exe
           if-no-files-found: error
           retention-days: 14

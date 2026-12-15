@@ -4,10 +4,10 @@
 AppId=com.rnmdteam.tgu.desktop
 AppName=TGU Desktop
 AppPublisher=RNMDTEAM
-AppVersion=0.4.5
-VersionInfoVersion=0.4.5.0
-DefaultDirName={localappdata}\Programs\TGU Desktop
-PrivilegesRequired=lowest
+AppVersion=0.4.6
+VersionInfoVersion=0.4.6.0
+DefaultDirName={autopf}\TGU Desktop
+PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
 MinVersion=10.0
@@ -21,27 +21,25 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 OutputDir=out
-OutputBaseFilename=TGU-Desktop-0.4.5-Setup-x64
+OutputBaseFilename=TGU-Desktop-0.4.6-Setup-x64
 CloseApplications=yes
 RestartApplications=no
 AllowCancelDuringInstall=yes
 [Languages]
 Name: "ru"; MessagesFile: "compiler:Languages\Russian.isl"
 [Types]
-Name: "full"; Description: "TGU Desktop с профилями Flowseal"
+Name: "full"; Description: "TGU Desktop с DPI Flowseal"
 Name: "minimal"; Description: "Только TGU Desktop"
 Name: "custom"; Description: "Выборочная установка"; Flags: iscustom
 [Components]
-Name: "client"; Description: "TGU Desktop и системные компоненты DPI Lab"; Types: full minimal custom; Flags: fixed
-Name: "packet"; Description: "Flowseal 2.0.0 для Packet Lab · загрузка с GitHub"; Types: full
+Name: "client"; Description: "TGU Desktop"; Types: full minimal custom; Flags: fixed
+Name: "packet"; Description: "DPI · Flowseal 2.0.0 (15 стратегий) · загрузка с GitHub"; Types: full
 [Tasks]
 Name: "desktopicon"; Description: "Создать ярлык на рабочем столе"
 [Dirs]
 Name: "{userappdata}\com.rnmdteam.tgu.desktop"; Flags: uninsneveruninstall
 [Files]
-Source: "..\dpi-lab-portable\tgu-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dpi-lab-portable\dpi\windows\*"; DestDir: "{app}\dpi\windows"; Flags: ignoreversion
-Source: "..\dpi-lab-portable\licenses\*"; DestDir: "{app}\licenses"; Flags: ignoreversion recursesubdirs
+Source: "..\src-tauri\target\release\tgu-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\WINDOWS_DPI_LAB.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "generated\packet\*"; DestDir: "{#PacketDir}"; Components: packet; Flags: ignoreversion recursesubdirs
 Source: "{tmp}\winws2.exe"; DestDir: "{#PacketDir}\bin"; Components: packet; Flags: external ignoreversion
@@ -77,8 +75,25 @@ begin
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  LegacyDir, LegacyUninstaller: String;
+  ResultCode: Integer;
 begin
   Result := '';
+  LegacyDir := ExpandConstant('{localappdata}\Programs\TGU Desktop');
+  if CompareText(LegacyDir, ExpandConstant('{app}')) <> 0 then begin
+    LegacyUninstaller := AddBackslash(LegacyDir) + 'unins000.exe';
+    if FileExists(LegacyUninstaller) then begin
+      if not Exec(LegacyUninstaller, '/VERYSILENT /SUPPRESSMSGBOXES /NORESTART', LegacyDir, SW_HIDE, ewWaitUntilTerminated, ResultCode) then begin
+        Result := 'Не удалось удалить предыдущую пользовательскую установку TGU.';
+        exit;
+      end;
+      if ResultCode <> 0 then begin
+        Result := 'Предыдущая установка TGU завершилась с ошибкой.';
+        exit;
+      end;
+    end;
+  end;
   if not WizardIsComponentSelected('packet') then exit;
   Downloads.Clear;
   Downloads.Show;
