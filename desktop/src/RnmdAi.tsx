@@ -8,6 +8,12 @@ export type AiView = {
   plan: { parts: number; gap_ms: number };
   calls: number; limit: number; waiting: boolean;
   decisions: number; changes: number; last_batch: string | null;
+  lab: {
+    baseline: number; verified: number; attempts: number; holds: number; scored: number;
+    skipped: number; note: string; storage_ok: boolean;
+    memory: {plan: {parts: number; gap_ms: number}; points: number; before_tls: number; after_tls: number;
+      before_http: number; after_http: number}[];
+  };
   last_answer: { parts: number; gap_ms: number; reason: string; explanation?: string } | null;
   problem: string | null;
   suspended: boolean;
@@ -85,18 +91,19 @@ export function NvidiaSettings({ model, setModel, locked, consent, setConsent }:
     {message && <p role="status">{message}</p>}
     {error && <p className="nv-error" role="alert">{error}</p>}
     <p>Для проверки API и запросов модели TGU использует системные настройки прокси Windows. Включать PAC в TGU для этого не нужно.</p>
-    <p>Тест начнётся с контрольной отправки. Модель выбирает от 1 до 16 записей и паузу от 0 до 15 мс для новых подключений. При ошибке включается контрольная отправка. Для ошибки формата предусмотрен один автоматический повтор в пределах общей квоты.</p>
+    <p>Сначала монитор собирает два стабильных контрольных цикла. Модель предлагает число записей (1–16) и паузу (0–15 мс). После двух совпадающих проб с новым планом TGU сравнивает результаты и возвращает контрольный режим.</p>
+    <p>На план даётся до трёх циклов. При нехватке данных оценки нет. Два пропуска подряд останавливают запросы к модели.</p>
     <p>До 5 запросов за запуск с интервалом от 30 секунд. Расходуется квота NVIDIA. Ключ хранится в Windows.</p>
     <label className="nv-consent">
       <input type="checkbox" checked={consent} disabled={!present || busy || locked || dirty || !model.trim()}
         onChange={e => setConsent(e.currentTarget.checked)}/>
-      <span>Разрешаю отправлять в NVIDIA сводные счётчики, задержки и параметры отправки. Имена сайтов, IP и содержимое соединений в отчёт для модели не входят.</span>
+      <span>Разрешаю отправлять в NVIDIA сводные показатели, параметры и последние 8 оценок для выбранной метки сети. В SQLite на этом ПК хранится до 100 оценок на метку. Адреса, метка и содержимое соединений в запрос не входят.</span>
     </label>
   </div>;
 }
 
 const labels: Record<string, string> = {
-  start: "СТАРТ", stop: "СТОП", probe: "ЗАМЕР", wire: "ЗАПИСЬ", request: "ЗАПРОС",
+  memory: "ПАМЯТЬ", start: "СТАРТ", stop: "СТОП", probe: "ЗАМЕР", wire: "ЗАПИСЬ", request: "ЗАПРОС",
   summary: "ПОЧЕМУ", retry: "ПОВТОР", model: "МОДЕЛЬ", action: "РЕЖИМ", error: "ОШИБКА", result: "ИТОГ", pause: "ПАУЗА", limit: "ЛИМИТ"
 };
 
@@ -122,14 +129,25 @@ export function NvidiaConsole({ ai, running, active, session }: { ai: AiView; ru
   useEffect(() => {
     if (follow && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [last?.at_ms, last?.text, follow]);
-  const status = !active ? "Остановлен" : !running ? "Монитор на паузе" : ai.suspended ? "Запросы остановлены"
+  const status = !active ? "Остановлен" : !running ? "Монитор на паузе" : ai.suspended || ai.lab.holds >= 2 ? "Запросы остановлены"
     : ai.waiting ? "Ожидаю решение" : ai.retry_queued ? "Повтор запланирован"
-    : ai.calls >= ai.limit ? "Лимит достигнут" : "Мониторинг";
+    : ai.plan.parts > 1 ? "Проверка плана" : ai.calls >= ai.limit ? "Лимит достигнут" : "Контроль";
   return <section className="panel settings-panel nv-console">
-    <div className="panel-heading"><div><h3>Консоль NVIDIA</h3><p>{ai.model} · {status}</p></div>
+    <div className="panel-heading"><div><h3>Эксперименты NVIDIA</h3><p>{ai.model} · {status}</p></div>
       <span className="state-pill">API {ai.calls}/{ai.limit}</span>
     </div>
-    <p className="nv-heading">Решений за сеанс {ai.decisions} · изменений настроек {ai.changes}</p>
+    <div className="nv-answer">
+      <b>За сеанс · решений {ai.decisions} · планов принято {ai.changes} · оценено {ai.lab.scored} · без оценки {ai.lab.skipped}</b>
+      <p role="status">{ai.lab.note || "Жду контрольные замеры."}</p>
+      {ai.plan.parts > 1 && <p>Совпадающих замеров {ai.lab.verified}/2 · попыток {ai.lab.attempts}/3</p>}
+      <details>
+        <summary>История оценок · {ai.lab.memory.length} · {ai.lab.storage_ok ? "SQLite" : "в памяти"}</summary>
+        <p>За изменение числа адресов с HTTP 2xx начисляется ±100 баллов, с успешным TLS ±10. Ноль означает неизменный итог. Пропуски не оцениваются.</p>
+        {ai.lab.memory.map((x, i) => <p key={i}>
+          <b>{x.points > 0 ? "+" : ""}{x.points}</b> · записей {x.plan.parts} · {x.plan.gap_ms} мс · TLS {x.before_tls} → {x.after_tls} · 2xx {x.before_http} → {x.after_http}
+        </p>)}
+      </details>
+    </div>
     {ai.last_answer && <div className="nv-answer">
       <b>Последнее решение NVIDIA</b>
       {ai.last_batch && <p>{ai.last_batch}</p>}

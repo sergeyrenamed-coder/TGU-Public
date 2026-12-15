@@ -45,7 +45,7 @@ type EngineStatus = {
 };
 type DirectProfile = "control" | "rnmd" | "paced" | "nvidia";
 const profileLabels: Record<DirectProfile, string> = {
-  nvidia: "NVIDIA · тест",
+  nvidia: "NVIDIA · эксперименты",
   paced: "Отправка частями",
   control: "Контрольный прокси",
   rnmd: "Обработка TLS 0.2"
@@ -284,7 +284,7 @@ function App() {
     setDirectError("");
     try {
       const status = await invoke<DirectStatus>("direct_engine_" + command,
-        command === "start" ? { systemPac: routeWindows, profile,
+        command === "start" ? { systemPac: profile !== "nvidia" && routeWindows, profile,
           nvidiaOptIn: profile === "nvidia" && aiConsent,
           nvidiaModel: profile === "nvidia" ? aiModel.trim() : null } : undefined);
       setDirect(status);
@@ -754,7 +754,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.7.3</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.8.0</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
@@ -774,7 +774,7 @@ function App() {
               <select disabled={directBusy || direct?.active}
                 value={direct?.active ? direct.profile : profile}
                 onChange={event => { setProfile(event.target.value as DirectProfile); setAiConsent(false); }}>
-                <option value="nvidia">NVIDIA · эксперимент с API</option>
+                <option value="nvidia">NVIDIA · экспериментальный режим</option>
                 <option value="paced">Отправка частями · пауза 10 мс</option>
                 <option value="control">Контроль · HTTPS без изменения TLS</option>
                 <option value="rnmd">RNMD · обработка ClientHello из версии 0.2</option>
@@ -785,10 +785,12 @@ function App() {
             {(direct?.active ? direct.profile : profile) === "paced" &&
               <p>Прокси передаёт начало TLS-соединения за несколько записей в сокет, сохраняя исходные байты. Дальше данные идут без добавленных пауз.</p>}
             <p>Монитор сравнит два маршрута для девяти доменов каждые 10 секунд. На TLS отводится 6 секунд. При запуске и примерно раз в минуту проверяются IPv4, IPv6, загрузка двух изображений и Discord WebSocket без авторизации.</p>
-            <label><input type="checkbox" checked={direct?.active ? direct.system_pac : routeWindows}
+            {(direct?.active ? direct.profile : profile) === "nvidia"
+              ? <p>Проверки выполняет только монитор. Системный прокси Windows и трафик приложений остаются без изменений.</p>
+              : <><label><input type="checkbox" checked={direct?.active ? direct.system_pac : routeWindows}
               disabled={directBusy || direct?.active} onChange={event => setRouteWindows(event.target.checked)}/> Подключить приложения через системный PAC Windows</label>
             <p>При включении TGU временно задаст сценарий прокси для выбранных доменов. После остановки восстановит настройки. Отключи галочку для проверки только в мониторе.</p>
-            <p>После запуска заново открой браузер и Discord. Голосовой UDP и QUIC работают вне этого режима.</p>
+            <p>После запуска заново открой браузер и Discord. Голосовой UDP и QUIC работают вне этого режима.</p></>}
             {direct?.message && <p>{direct.message} {direct.pac_message}</p>}
             {directError && <p role="alert">{directError}</p>}
             {direct && direct.session > 0 && <dl className="direct-details">

@@ -295,7 +295,10 @@ pub fn network_monitor_start(
             let lab_state = task_app.state::<crate::dpi_lab::LabState>();
             let direct = lab_state.rnmd_status().await;
             let controller = direct.controller.as_ref().filter(|_| direct.active);
-            let plan = controller.map(|ai| ai.begin(generation));
+            let plan = match controller {
+                Some(ai) => Some(ai.begin_monitor(generation, &path, network.label()).await),
+                None => None,
+            };
             let phase = if direct.active { "running" } else { "off" };
             let profile = if direct.active {
                 let pac = if direct.system_pac { "PAC" } else { "только монитор" };
@@ -361,7 +364,9 @@ pub fn network_monitor_start(
                                 history.push(point);
                                 if history.len() > 120 { history.remove(0); }
                             }
-                            if let Some(ai) = controller { ai.finish(generation, &snapshot); }
+                            if let Some(ai) = controller {
+                                ai.finish_monitor(generation, &snapshot, &path, network.label()).await;
+                            }
                             let summary_error = update_summary(&shared, &path, &snapshot, &mode).err();
                             if let Ok(mut latest) = shared.latest.lock() {
                                 // Cache only for the UI, after writing the original probes once.
@@ -384,6 +389,7 @@ pub fn network_monitor_start(
                             }
                         }
                         Err(error) => {
+                            if let Some(ai) = controller { ai.failed_cycle(generation); }
                             if let Ok(mut last_error) = shared.last_error.lock() {
                                 *last_error = Some(error);
                             }
@@ -391,6 +397,7 @@ pub fn network_monitor_start(
                     }
                 }
                 Err(error) => {
+                    if let Some(ai) = controller { ai.failed_cycle(generation); }
                     if let Ok(mut last_error) = shared.last_error.lock() {
                         *last_error = Some(error);
                     }

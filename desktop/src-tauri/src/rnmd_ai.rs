@@ -11,6 +11,10 @@ use std::{
 };
 use tokio::sync::oneshot;
 
+#[path = "rnmd_trials.rs"]
+mod trials;
+use trials::{Lab, Score};
+
 const MAX_CALLS: u8 = 5;
 const PERIOD: Duration = Duration::from_secs(30);
 const STORE_ERROR: &str = "Не удалось открыть хранилище учётных данных Windows.";
@@ -18,8 +22,8 @@ const NO_KEY: &str = "Сначала сохрани API-ключ NVIDIA в TGU."
 const PROMPT: &str = r#"Return a single JSON object for a paired connection quality test, no markdown.
 Fields: parts (integer 1..16), gap_ms (integer 0..15), reason ("baseline", "latency", "timeouts", "retries", "compare", "stable"), explanation (a short user-facing sentence in Russian, under 240 characters). No additional fields.
 Summarize one observed fact and the purpose of the test. Exclude private reasoning, instructions, links, secrets and invented measurements. Never claim access is restored.
-The input contains paired HTTPS measurements. parts is the requested number of writes of the first unchanged TLS record. gap_ms is a delay between writes. For one write use gap_ms=0. Prioritize completed TLS, then HTTP 2xx, then lower latency. HTTP errors are not service success.
-Every request contains measured cycles. Use only these observations. If your parameters match current_plan, explain why you are keeping them. Identical settings do not constitute a new comparison."#;
+The input contains paired HTTPS measurements. parts is the requested number of writes of the first unchanged TLS record. gap_ms is a delay between writes. For one write use gap_ms=0. The monitor already collected a stable baseline. Prefer more HTTP 2xx, then more completed TLS. HTTP errors are not service success.
+Use only the supplied observations. Propose a single untested, supported configuration for a controlled monitor comparison and state a testable hypothesis. Never infer effects of untested changes. The numeric history contains independently measured outcomes, newest first. Prior results may be from earlier sessions. Avoid plans in tested_this_series and inconclusive_this_series. Inconclusive means unscored, never a loss. If no useful comparison is possible, keep current_plan. This is a hold and is not scored. Two consecutive holds end the experiment."#;
 const TEST_PROMPT: &str = r#"This is an API format check. Return only this JSON object: {"parts":1,"gap_ms":0,"reason":"baseline","explanation":"Проверка API без сетевых замеров. Параметры подключения не меняются."}"#;
 
 fn entry() -> Result<Entry, String> {
@@ -67,7 +71,7 @@ fn validate_model(model: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, serde::Deserialize)]
 pub struct Plan {
     pub parts: u8,
     pub gap_ms: u8,
@@ -87,13 +91,14 @@ impl Plan {
 struct Totals {
     checks: usize, tcp_ok: usize, tls_ok: usize, http_2xx: usize, tls_timeouts: usize,
     retransmitting: usize, tcp_samples: usize, median_tcp_ms: Option<u64>,
-    records_written: usize, writes: u64,
+    records_written: usize, writes: u64, connect_failures: usize,
 }
 fn totals<'a>(checks: impl Iterator<Item = &'a NetworkCheck>) -> Totals {
     let mut t = Totals::default();
     let mut times = Vec::new();
     for c in checks {
         t.checks += 1;
+        t.connect_failures += usize::from(c.failed_stage.as_deref() == Some("connect"));
         t.tcp_ok += usize::from(c.tcp_443);
         if c.tcp_443 {
             if let Some(ms) = c.tcp_ms { times.push(ms); }
@@ -144,10 +149,17 @@ fn test_body(model: &str) -> Value {
     completion(model, TEST_PROMPT, json!({"mode":"api_check"}))
 }
 
+#[cfg(test)]
 fn request_body(model: &str, data: &[Observation], repair: bool) -> Value {
+    experiment_body(model, data, repair, &Lab::default())
+}
+
+fn experiment_body(model: &str, data: &[Observation], repair: bool, lab: &Lab) -> Value {
     let mut body = completion(model, PROMPT, json!({
         "mode": "measurement", "cycle_count": data.len(),
-        "current_plan": data.last().map(|o| o.plan), "observations": data
+        "current_plan": data.last().map(|o| o.plan), "observations": data,
+        "evaluations": lab.memory, "tested_this_series": lab.seen, "consecutive_holds": lab.holds,
+        "inconclusive_this_series": lab.unscored
     }));
     if repair {
         body["messages"][0]["content"] = json!(format!("{PROMPT}\nThe last answer failed validation. Return only the four JSON fields with a one-sentence public summary. Recheck integer ranges and use zero gap for one write."));
@@ -196,6 +208,7 @@ pub struct Event { at_ms: u64, kind: &'static str, text: String }
 pub struct View {
     model: String, plan: Plan, calls: u8, limit: u8, waiting: bool,
     events: VecDeque<Event>,
+    lab: Lab,
     decisions: u8, changes: u8,
     last_batch: Option<String>,
     last_answer: Option<Decision>,
@@ -258,15 +271,17 @@ impl State {
                 if let Some(summary) = &answer.explanation {
                     self.log("summary", summary.clone());
                 }
-                let changed = self.view.plan != answer.plan;
-                self.view.changes += u8::from(changed);
-                self.view.plan = answer.plan;
+                if self.view.lab.proposal(answer.plan) {
+                    self.view.changes += 1;
+                    self.view.plan = answer.plan;
+                }
                 self.view.last_answer = Some(answer);
-                self.log("action", if changed { "Применено к новым подключениям.".into() }
-                    else { "Параметры совпали. Нового сравнения нет.".into() });
+                self.log("action", self.view.lab.note.clone());
             }
             Err(error) => {
                 self.view.plan = Plan::BASE;
+                self.view.lab.skipped += 1;
+                self.view.lab.note = "Ответ отклонён. Без оценки.".into();
                 self.view.last_answer = None;
                 self.view.last_batch = None;
                 self.view.problem = Some(error.message.clone());
@@ -287,6 +302,31 @@ impl State {
         }
     }
 
+    fn interrupt(&mut self, reason: &str) {
+        self.cancel();
+        if self.view.plan != Plan::BASE {
+            self.view.lab.abort(reason);
+            self.view.plan = Plan::BASE;
+            self.log("result", self.view.lab.note.clone());
+        } else {
+            self.view.lab.reset_window();
+        }
+    }
+
+    fn evaluate(&mut self, snapshot: &DiagnosticsSnapshot) -> Option<Score> {
+        let plan = self.view.plan;
+        self.observe(Observation::new(snapshot, plan));
+        if plan == Plan::BASE && (self.view.lab.holds >= 2 || self.view.suspended || self.concluded) {
+            return None;
+        }
+        let (done, score) = self.view.lab.observe(plan, snapshot);
+        if done { self.view.plan = Plan::BASE; }
+        if plan != Plan::BASE || self.view.lab.baseline == 0 {
+            self.log("result", self.view.lab.note.clone());
+        }
+        score
+    }
+
     fn resume(&mut self) -> Result<(), String> {
         if self.closed || self.monitor_id.is_none() || !self.view.suspended || !self.view.can_retry
             || self.pending.is_some() || self.view.calls >= MAX_CALLS {
@@ -301,6 +341,7 @@ impl State {
 
     fn due(&self) -> bool {
         !self.closed && !self.view.suspended && self.pending.is_none() && self.view.calls < MAX_CALLS
+            && self.view.lab.holds < 2 && self.view.plan == Plan::BASE
             && self.last_request.is_none_or(|t| t.elapsed() >= PERIOD)
     }
 
@@ -313,13 +354,9 @@ impl State {
             "Цикл {n} · TLS напрямую {}/{} · RNMD {}/{} · HTTP 2xx через RNMD {}/{} · таймаутов TLS {} · повторов на {} из {} соединений.",
             d.tls_ok, d.checks, p.tls_ok, p.checks, p.http_2xx, p.checks, p.tls_timeouts, p.retransmitting, p.tcp_samples));
         self.log("wire", format!("{} · фактически {} записей для {} подключений.", item.plan.label(), p.writes, p.records_written));
-        if let Some(old) = self.history.back().filter(|old| old.plan != item.plan) {
-            self.log("result", format!("После изменения · TLS {}/{} → {}/{} · HTTP 2xx {} → {}.",
-                old.proxy.tls_ok, old.proxy.checks, p.tls_ok, p.checks, old.proxy.http_2xx, p.http_2xx));
-        }
         if self.history.len() >= 24 { self.history.pop_front(); }
         self.history.push_back(item);
-        if self.view.calls >= MAX_CALLS && self.pending.is_none() && !self.concluded && !self.view.suspended {
+        if self.view.calls >= MAX_CALLS && self.view.plan == Plan::BASE && self.pending.is_none() && !self.concluded && !self.view.suspended {
             self.concluded = true;
             self.log("limit", format!("Лимит запросов исчерпан. Решений {} · изменений настроек {}. Монитор продолжает проверку.",
                 self.view.decisions, self.view.changes));
@@ -339,7 +376,7 @@ impl Controller {
     fn init(model: String) -> Self {
         let mut state = State {
             view: View { model, plan: Plan::BASE, calls: 0, limit: MAX_CALLS, waiting: false, events: VecDeque::new(),
-                decisions: 0, changes: 0, last_batch: None,
+                lab: Lab::default(), decisions: 0, changes: 0, last_batch: None,
                 last_answer: None, problem: None, suspended: false, retry_queued: false, can_retry: false },
             pending: None, last_request: None, history: VecDeque::new(), closed: false,
             monitor_id: None, cycles: 0, concluded: false,
@@ -358,7 +395,7 @@ impl Controller {
     pub fn pause(&self) {
         let mut s = self.state();
         if !s.closed {
-            s.cancel();
+            s.interrupt("монитор остановлен");
             s.monitor_id = None;
             s.log("pause", "Монитор остановлен. Новых запросов к NVIDIA нет.".into());
         }
@@ -368,7 +405,7 @@ impl Controller {
         let mut s = self.state();
         if !s.closed {
             s.closed = true;
-            s.cancel();
+            s.interrupt("сеанс завершён");
             s.log("stop", "Сеанс RNMD завершён.".into());
         }
     }
@@ -379,7 +416,10 @@ impl Controller {
         let mut s = self.state();
         if s.closed { return Plan::BASE; }
         if s.monitor_id != Some(generation) {
-            s.cancel();
+            s.interrupt("смена серии");
+            s.view.lab.seen.clear();
+            s.view.lab.unscored.clear();
+            s.view.lab.holds = 0;
             s.monitor_id = Some(generation);
             s.history.clear();
             s.view.last_answer = None;
@@ -397,12 +437,55 @@ impl Controller {
         s.view.plan
     }
 
-    pub fn finish(&self, generation: u64, snapshot: &DiagnosticsSnapshot) {
+    pub async fn begin_monitor(&self, generation: u64, path: &std::path::Path, network: &'static str) -> Plan {
+        let starting = self.state().monitor_id != Some(generation);
+        if starting {
+            let file = path.with_file_name("rnmd-experiments.sqlite3");
+            let previous = tokio::task::spawn_blocking(move || trials::memory(&file, network, None)).await;
+            let mut s = self.state();
+            if s.closed { return Plan::BASE; }
+            s.view.lab.memory.clear();
+            s.view.lab.storage_ok = false;
+            if let Ok(Ok(scores)) = previous {
+                let count = scores.len();
+                s.view.lab.storage_ok = true;
+                s.view.lab.memory = scores;
+                s.log("memory", format!("SQLite · загружено оценок для этой метки сети {count}."));
+            } else {
+                s.log("error", "Память SQLite недоступна. Результаты останутся в сеансе.".into());
+            }
+        }
+        self.begin(generation)
+    }
+
+    pub fn failed_cycle(&self, generation: u64) {
         let mut s = self.state();
-        if s.closed || s.monitor_id != Some(generation) || snapshot.rnmd_checks.is_empty() { return; }
-        let observation = Observation::new(snapshot, s.view.plan);
-        s.observe(observation);
-        if !s.due() { return; }
+        if !s.closed && s.monitor_id == Some(generation) {
+            s.interrupt("ошибка монитора или записи журнала");
+            s.log("error", "Замер прерван. Без оценки.".into());
+        }
+    }
+
+    pub async fn finish_monitor(&self, generation: u64, snapshot: &DiagnosticsSnapshot,
+        path: &std::path::Path, network: &'static str) {
+        if let Some(score) = self.finish(generation, snapshot) {
+            let file = path.with_file_name("rnmd-experiments.sqlite3");
+            let saved = tokio::task::spawn_blocking(move || trials::memory(&file, network, Some(score))).await;
+            let mut s = self.state();
+            if s.monitor_id == Some(generation) {
+                s.view.lab.storage_ok = matches!(saved, Ok(Ok(_)));
+                if !s.view.lab.storage_ok {
+                    s.log("error", "Не удалось записать оценку в SQLite. Она доступна в этом сеансе.".into());
+                }
+            }
+        }
+    }
+
+    fn finish(&self, generation: u64, snapshot: &DiagnosticsSnapshot) -> Option<Score> {
+        let mut s = self.state();
+        if s.closed || s.monitor_id != Some(generation) { return None; }
+        let score = s.evaluate(snapshot);
+        if !s.due() || s.view.lab.baseline < 2 { return score; }
         let model = s.view.model.clone();
         let data: Vec<_> = s.history.iter().cloned().collect();
         let (tx, rx) = oneshot::channel();
@@ -413,10 +496,12 @@ impl Controller {
         let batch = batch_summary(index, s.cycles, &data);
         s.log("request", batch.clone());
         let repair = s.view.retry_queued;
+        let body = experiment_body(&model, &data, repair, &s.view.lab);
         let task = tokio::spawn(async move {
-            let _ = tx.send(ask(&model, request_body(&model, &data, repair)).await);
+            let _ = tx.send(ask(&model, body).await);
         });
         s.pending = Some(Pending { batch, task, rx });
+        score
     }
 }
 
@@ -424,8 +509,7 @@ impl Controller {
 impl Controller {
     pub(crate) fn fixture() -> Self {
         let c = Self::init("vendor/model".into());
-        c.state().apply(Ok(Decision { plan: Plan { parts: 3, gap_ms: 1 }, reason: "compare".into(),
-            goal: "test", explanation: None }));
+        c.state().view.plan = Plan { parts: 3, gap_ms: 1 };
         c
     }
 }
@@ -561,6 +645,7 @@ mod tests {
     fn quota_throttle_and_error_stop_requests() {
         let controller = Controller::fixture();
         let mut s = controller.state();
+        s.view.plan = Plan::BASE;
         assert!(s.due());
         s.last_request = Some(Instant::now());
         assert!(!s.due());
@@ -587,6 +672,7 @@ mod tests {
             tx.send(Ok(Decision { plan: next, goal: "test", reason: "compare".into(), explanation: None })).unwrap();
         };
         assert_eq!(c.begin(10), Plan::BASE);
+        c.state().view.lab.baseline = 2;
         queue();
         assert_eq!(c.plan(), Plan::BASE);
         assert_eq!(c.begin(10), next);

@@ -108,6 +108,7 @@ pub(crate) struct ProxyDetails {
     pub bytes_down: u64,
     pub modified: bool,
     pub paced_writes: u64,
+    pub applied_plan: Option<crate::rnmd_ai::Plan>,
     pub paced_ms: Option<u64>,
     pub first_reply_ms: Option<u64>,
     pub error: Option<String>,
@@ -239,7 +240,7 @@ const TARGETS: &[DcTarget] = &[
     DcTarget { label: "Additional access point", address: "95.161.76.100", family: "IPv4", source: "OONI Telegram test reference" },
 ];
 
-const NETWORK_HOSTS: &[&str] = &[
+pub(crate) const NETWORK_HOSTS: &[&str] = &[
     "web.telegram.org",
     "api.telegram.org",
     "telegram.org",

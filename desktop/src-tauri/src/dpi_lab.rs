@@ -393,8 +393,8 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
     let valid = allowed(host) && sni(&b).is_some_and(|(_, name)| name.eq_ignore_ascii_case(host));
     if m == Mode::Paced && valid {
         let began = Instant::now();
-        let (chunks, gap) = if let Some(controller) = &stats.ai {
-            let plan = controller.plan();
+        let applied = stats.ai.as_ref().map(|controller| controller.plan());
+        let (chunks, gap) = if let Some(plan) = applied {
             (b.chunks(plan.chunk_size(b.len())), Duration::from_millis(plan.gap_ms.into()))
         } else {
             (paced_chunks(&b), WRITE_GAP)
@@ -409,7 +409,10 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
             trace.update(|p| p.paced_writes += 1);
         }
         let elapsed_ms = began.elapsed().as_millis() as u64;
-        trace.update(|p| p.paced_ms = Some(elapsed_ms));
+        trace.update(|p| {
+            p.paced_ms = Some(elapsed_ms);
+            p.applied_plan = applied;
+        });
         stats.paced.fetch_add(1, Ordering::Relaxed);
         g.applied(m, true);
         stats.event(format!("{label}: RNMD Paced, {count} writes, {elapsed_ms} ms"));
@@ -540,6 +543,10 @@ async fn handle(mut client: TcpStream, selected: Mode, scope:Scope, stats: Arc<C
     stats.event(format!("{label}: CONNECT selected={}, scope={}, planned={}",mode_label(selected),scope.id(),mode_label(m)));
     // Only the monitor registers a trace. Ordinary application sockets never do.
     let trace = stats.probes.take(client.peer_addr()?);
+    if stats.ai.is_some() && !trace.enabled() {
+        client.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await?;
+        return Ok(());
+    }
     let started = Instant::now();
     trace.update(|p| p.stage = "dns");
     let upstream = timeout(Duration::from_secs(12), async {
@@ -664,6 +671,9 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
 // Both entry points hold MODE_LOCK so a start cannot race logout or another engine.
 pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool, profile: Profile,
     ai: Option<Arc<crate::rnmd_ai::Controller>>) -> Result<(), String> {
+    if profile == Profile::Nvidia && system_pac {
+        return Err("Для экспериментов NVIDIA доступен только монитор.".into());
+    }
     if (profile == Profile::Nvidia) != ai.is_some() {
         return Err("Проверь параметры режима NVIDIA.".into());
     }
@@ -713,6 +723,17 @@ async fn start_transport(
         let mut check=interval(Duration::from_secs(60));
         check.set_missed_tick_behavior(MissedTickBehavior::Skip);
         check.tick().await;
+        // A slow account check must not block accepting loopback probes. Keep the
+        // refresh future owned by this task, with the original fail-closed deadline.
+        let authorization_lost = async {
+            loop {
+                check.tick().await;
+                if !matches!(timeout(Duration::from_secs(25), authorized(&task_app, Some(&owner))).await, Ok(Ok(_))) {
+                    break;
+                }
+            }
+        };
+        tokio::pin!(authorization_lost);
         loop {
             tokio::select! {
                 _ = ownership.tick(), if guard.is_some() => {
@@ -721,11 +742,9 @@ async fn start_transport(
                         break;
                     }
                 }
-                _ = check.tick() => {
-                    if !matches!(timeout(Duration::from_secs(25),authorized(&task_app,Some(&owner))).await,Ok(Ok(_))) {
-                        task_stats.reason("Остановлено: не удалось подтвердить TGU+.");
-                        break;
-                    }
+                _ = &mut authorization_lost => {
+                    task_stats.reason("Остановлено: не удалось подтвердить TGU+.");
+                    break;
                 }
                 _ = sessions.join_next(), if !sessions.is_empty() => {}
                 result = listener.accept() => match result {
@@ -944,6 +963,7 @@ mod tests {
         trace.update(|p| {
             assert_eq!(p.bytes_up, input.len() as u64);
             assert_eq!(p.paced_writes, if paced { chunks as u64 } else { 0 });
+            assert_eq!(p.applied_plan, stats.ai.as_ref().map(|controller| controller.plan()));
             assert!(!p.modified);
         });
     }
