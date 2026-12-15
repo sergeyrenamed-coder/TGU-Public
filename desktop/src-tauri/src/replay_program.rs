@@ -74,7 +74,7 @@ pub(super) fn execute(code: &str, frames: &[Frame], split: usize) -> Result<Resu
     let mut engine = Engine::new();
     engine.set_optimization_level(OptimizationLevel::None)
         .set_allow_looping(false).set_allow_shadowing(false)
-        .set_max_expr_depths(16, 8).set_max_operations(400).set_max_variables(24);
+        .set_max_expr_depths(16).set_max_operations(400).set_max_variables(24);
     let ast = engine.compile(code).map_err(|_| "compile_error")?;
     let mut state = [Memory::default(); 9];
     let mut out = ResultSet { train: Stats::default(), check: Stats::default(), choices: Vec::new() };
