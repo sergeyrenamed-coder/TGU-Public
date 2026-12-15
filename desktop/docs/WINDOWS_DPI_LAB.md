@@ -71,9 +71,30 @@ The PAC now also sends exactly example.com through the relay as an unmodified TC
 
 ## Stage 3 — upstream reference packet laboratory
 
-The new Packet Lab is a separate, optional upstream Zapret 2 process, not an RNMD
-reimplementation. The reference package is **not redistributed by TGU**.
-Download the official bundle at the pinned revision:
+### Windows setup (0.4.5, x64)
+
+Run TGU-Desktop-0.4.5-Setup-x64.exe as the intended Windows user. The default installation
+writes the client to %LOCALAPPDATA%\Programs\TGU Desktop and the optional Flowseal 2.0.0
+catalog to %APPDATA%\com.rnmdteam.tgu.desktop\dpi\flowseal-2.0.0. The installer fetches
+four binary dependencies from upstream revision 7c8937de28e0cf6534e565f2ee3820450018e7f0,
+checking SHA-256. Select the client-only installation to install without that download.
+Close TGU via the tray before repair. Rerun the installer with the component selected
+to restore missing or changed managed files. Keep the same Windows account when
+running the client. Uninstall removes managed files and leaves user data in place.
+
+Packet Lab requires TGU+ and an explicit manual launch with administrator rights.
+Only approved assets from the pinned catalog are copied to a fresh temporary working
+directory in Program Files. TGU starts winws2 directly, with no batch files, service
+installation, automatic startup or background updates. The 15 imported Flowseal
+profiles use upstream lists, TCP and UDP and can affect other applications. They use
+the stock initial settings with game filtering disabled. Avoid simultaneous packet
+engines. Stop the profile before playing games with incompatible drivers.
+The seven original TGU profiles retain their TLS-only scope.
+
+### Portable fallback
+
+For a standalone client without the installed component, Packet Lab retains support
+for a manually supplied reference package. Download the official bundle at the pinned revision:
 https://github.com/bol-van/zapret-win-bundle/archive/12ca9245f2bac518ad412268e1387698f12e89d5.zip
 Extract the upstream `zapret-winws` folder into `dpi/reference/` alongside the
 TGU executable. Keep the existing `dpi/windows` folder from our portable artifact.
@@ -92,7 +113,7 @@ signature enforcement remains enabled. Do not disable Secure Boot or antivirus.
 5. Stop the profile after testing. No Windows service or global proxy setting is
    created by TGU. WinDivert can install its signed driver on demand. A job object
    bounds the child process lifetime, and sign-out, tray exit and periodic failed
-   license verification stop the worker. Filters are limited to outbound TLS/443
+   license verification stop the worker. The original TGU filters are limited to outbound TLS/443
    and the explicit service hostlist; there is no QUIC or Discord voice profile yet.
 
 The full research catalog is in WINDOWS_DPI_STRATEGIES.md. BlockCheck2 remains

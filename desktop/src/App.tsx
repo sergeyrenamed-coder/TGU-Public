@@ -309,7 +309,7 @@ function App() {
   }
   const [section, setSection] = useState<Section>("overview");
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.4");
+  const [appVersion, setAppVersion] = useState("0.4.5");
   const [rnmdAccount, setRnmdAccount] = useState<RnmdAccount | null>(null);
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [dpiProbe, setDpiProbe] = useState<DpiProbe | null>(null);
@@ -718,9 +718,13 @@ function App() {
             {labError && <p role="alert">{labError}</p>}
           </section>
           <section className="panel settings-panel">
-            <div className="panel-heading"><div><h3>Packet Lab · Zapret 2 (эталон)</h3><p>Отдельный upstream winws2 через WinDivert. Только TLS/443 и список целевых доменов.</p></div><button className="button primary" disabled={!reference || (!reference.active && !reference.available) || refBusy || labBusy || lab?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleReference()}>{refBusy ? "…" : reference?.active ? "Остановить" : "Запустить"}</button></div>
-            <label className="form-field"><span>Пакетная стратегия</span><select disabled={reference?.active || refBusy} value={refStrategy} onChange={e=>setRefStrategy(e.target.value)}>{reference?.profiles.map(p=><option key={p.id} value={p.id}>{p.label} · {p.description}</option>)}</select></label>
-            <p>{reference?.available ? "Эталонный пакет найден; содержимое проверяется перед запуском." : "Нужен официальный закреплённый пакет Zapret. Инструкция в WINDOWS_DPI_LAB.md; сторонние бинарники не входят в TGU."}</p>
+            <div className="panel-heading"><div><h3>Packet Lab · Zapret 2</h3><p>{refStrategy.startsWith("flowseal-")
+                ? "Профили Flowseal используют системный WinDivert для TCP и UDP. Могут затронуть другие приложения. Игровой фильтр отключён."
+                : "Профили TGU · только TLS/443 и целевые домены."}</p></div><button className="button primary" disabled={!reference || (!reference.active && !reference.available) || refBusy || labBusy || lab?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleReference()}>{refBusy ? "…" : reference?.active ? "Остановить" : "Запустить"}</button></div>
+            <label className="form-field"><span>Пакетная стратегия</span><select disabled={reference?.active || refBusy} value={refStrategy} onChange={e=>setRefStrategy(e.target.value)}>{reference?.profiles.map(p=><option key={p.id} value={p.id}>{p.id.startsWith("flowseal-") ? "Flowseal · " + p.label : p.label + " · " + p.description}</option>)}</select></label>
+            <p>{reference?.available
+              ? "Пакет найден. Перед запуском TGU проверит файлы. Нужны права администратора."
+              : "Установи или восстанови компонент Flowseal через установщик TGU Desktop."}</p>
             {reference && <><small>{reference.directory}</small><p>{reference.message}{reference.exit_code !== null ? " · Exit "+reference.exit_code : ""}</p>{reference.output && <details><summary>Вывод winws2 (последние 4 KiB)</summary><pre style={{whiteSpace:"pre-wrap",overflowWrap:"anywhere"}}>{reference.output}</pre></details>}</>}
             <button type="button" className="button secondary" disabled={refBusy || labBusy || lab?.active || !rnmdAccount?.has_tgu_plus} onClick={()=>void checkReference()}>HTTPS-тест (Direct / текущий профиль)</button>
             {refChecks.length>0 && <><p>Профиль: {refCheckLabel}</p>{refChecks.map(q=><div className="diagnostic-row" key={q.name}><span>{q.name}</span><div><b>{q.http_status===null?"Ошибка":"HTTP "+q.http_status}</b><small>{q.error || "Ответ получен"}</small></div><strong>{q.elapsed_ms} мс</strong></div>)}</>}

@@ -22,6 +22,7 @@ mod dpi;
 mod dpi_lab;
 mod double_split;
 mod dpi_reference;
+mod packet_bundle;
 mod system_pac;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

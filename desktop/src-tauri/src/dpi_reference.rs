@@ -1,6 +1,7 @@
 //! Optional, locally installed upstream reference engine for a bounded Windows lab.
 //! No downloading or elevation from the application; no arbitrary command arguments.
 use serde::Serialize;
+use crate::packet_bundle::{self, Catalog};
 use std::{path::PathBuf, sync::{Arc, Mutex as StdMutex}, time::{Duration,Instant}};
 use tauri::{AppHandle,Manager};
 use tokio::{sync::Mutex,task::JoinHandle};
@@ -27,7 +28,14 @@ const PROFILES:&[Profile]=&[
     Profile{id:"hostfakesplit",label:"HostFakeSplit",description:"Специализированный TLS-профиль",steps:&["hostfakesplit:tcp_md5"]},
     Profile{id:"fake_multi",label:"Fake + MultiDisorder",description:"Комбинация двух методов",steps:&["fake:blob=fake_default_tls:tcp_md5","multidisorder:pos=1,midsld"]},
 ];
-fn profile(id:&str)->Result<Profile,String> { PROFILES.iter().copied().find(|p|p.id==id).ok_or_else(||"Неизвестный профиль.".into()) }
+fn imported() -> impl Iterator<Item=Profile> {
+    packet_bundle::IDS.into_iter().zip(packet_bundle::LABELS).map(|(id,label)| Profile {
+        id,label,description:"Flowseal 2.0.0",steps:&[],
+    })
+}
+fn profile(id:&str)->Result<Profile,String> {
+    PROFILES.iter().copied().chain(imported()).find(|p|p.id==id).ok_or_else(||"Неизвестный профиль.".into())
+}
 fn source_dir()->Result<PathBuf,String> {
     let exe=std::env::current_exe().map_err(|e|e.to_string())?;
     Ok(exe.parent().ok_or("Не найдена папка TGU")?.join("dpi").join("reference").join("zapret-winws"))
@@ -69,13 +77,18 @@ pub struct ReferenceStatus {
     profiles:Vec<Profile>, strategy:Option<String>, message:String,
     exit_code:Option<i32>, output:String,
 }
-fn snapshot(r:Option<&Running>)->ReferenceStatus {
-    let dir=source_dir().unwrap_or_default();
+fn snapshot(app:&AppHandle,r:Option<&Running>)->ReferenceStatus {
+    let installed=packet_bundle::directory(app);
+    let managed=installed.is_some();
+    let dir=installed.unwrap_or_else(||source_dir().unwrap_or_default());
+    let mut profiles=PROFILES.to_vec();
+    if managed { profiles.extend(imported()); }
     let result=r.and_then(|r|r.result.lock().ok().map(|s|s.clone())).unwrap_or_default();
     ReferenceStatus {
         active:r.is_some_and(|r|!r.job.is_finished()),
-        available:files_present(&dir),directory:dir.display().to_string(),bundle:BUNDLE,
-        profiles:PROFILES.to_vec(),strategy:r.map(|r|r.profile.clone()),
+        available:if managed { Catalog::present(&dir) } else { files_present(&dir) },
+        directory:dir.display().to_string(),bundle:if managed { "Flowseal 2.0.0" } else { BUNDLE },
+        profiles,strategy:r.map(|r|r.profile.clone()),
         message:if result.message.is_empty() {"Эталонный движок остановлен.".into()}else{result.message},
         exit_code:result.exit_code,output:result.output,
     }
@@ -108,6 +121,21 @@ mod native {
             } else {Ok(())}
         }
     }
+    // Do not run with a working directory writable by unelevated users.
+    fn stage_root() -> Result<PathBuf,String> {
+        use windows_sys::Win32::{System::Com::CoTaskMemFree, UI::Shell::{SHGetKnownFolderPath,FOLDERID_ProgramFiles}};
+        use std::{ffi::OsString,os::windows::ffi::OsStringExt};
+        unsafe {
+            let mut raw = std::ptr::null_mut();
+            let hr=SHGetKnownFolderPath(&FOLDERID_ProgramFiles,0,std::ptr::null_mut(),&mut raw);
+            if hr < 0 || raw.is_null() { return Err("Не найдена системная папка Program Files.".into()); }
+            let mut len=0;
+            while *raw.add(len)!=0 { len+=1; }
+            let dir=PathBuf::from(OsString::from_wide(std::slice::from_raw_parts(raw,len)));
+            CoTaskMemFree(raw.cast());
+            Ok(dir)
+        }
+    }
     struct WorkDir(PathBuf);
     impl Drop for WorkDir { fn drop(&mut self){let _=fs::remove_dir_all(&self.0);} }
     pub struct Worker { child:Child, _job:Job, dir:WorkDir }
@@ -115,30 +143,39 @@ mod native {
         fn drop(&mut self){let _=self.child.kill();let _=self.child.wait();}
     }
     impl Worker {
-        pub fn launch(p:Profile)->Result<Self,String>{
-            let source=source_dir()?;
-            if !files_present(&source) {
-                return Err("Не найден эталонный пакет. Распакуй официальный архив в dpi/reference; см. WINDOWS_DPI_LAB.md.".into());
-            }
-            // Fresh directory with only pinned files; do not execute external scripts or custom profiles.
-            let dir=WorkDir(std::env::temp_dir().join(format!("tgu-ref-{:016x}",rand::random::<u64>())));
-            fs::create_dir(&dir.0).map_err(|e|e.to_string())?;
-            for &(rel,expected) in FILES {
-                let path=source.join(rel);
-                let meta=fs::metadata(&path).map_err(|e|format!("{rel}: {e}"))?;
-                if !meta.is_file() || meta.len()>16*1024*1024 {return Err(format!("Недопустимый файл: {rel}"));}
-                let bytes=fs::read(&path).map_err(|e|format!("{rel}: {e}"))?;
-                if git_blob_sha(&bytes)!=expected {return Err(format!("Файл не соответствует закреплённому upstream: {rel}"));}
-                let dest=dir.0.join(rel);
-                fs::create_dir_all(dest.parent().ok_or("Некорректный путь")?).map_err(|e|e.to_string())?;
-                fs::write(dest,bytes).map_err(|e|e.to_string())?;
-            }
-            fs::write(dir.0.join("targets.txt"),HOSTS).map_err(|e|e.to_string())?;
+        pub fn launch(p:Profile, installed:Option<PathBuf>)->Result<Self,String>{
+            let dir=WorkDir(stage_root()?.join(format!("TGU-session-{:016x}",rand::random::<u64>())));
+            fs::create_dir(&dir.0).map_err(|e| format!("Для Packet Lab запусти TGU от имени администратора. {e}"))?;
+            let (cwd,params) = if let Some(source) = installed {
+                let imported_args=Catalog::stage(&source,&dir.0,p.id)?;
+                let params=if p.id.starts_with("flowseal-") {
+                    imported_args.ok_or("В каталоге отсутствует выбранный профиль Flowseal.")?
+                } else {
+                    args(p).into_iter().map(|s|s.replace("@lua/","@../lua/")).collect()
+                };
+                (dir.0.join("bin"),params)
+            } else {
+                if p.id.starts_with("flowseal-") { return Err("Установи компонент Flowseal.".into()); }
+                let source=source_dir()?;
+                if !files_present(&source) { return Err("Не найден пакет. Повтори установку TGU с компонентом Flowseal.".into()); }
+                for &(rel,expected) in FILES {
+                    let path=source.join(rel);
+                    let meta=fs::metadata(&path).map_err(|e|format!("{rel}: {e}"))?;
+                    if !meta.is_file() || meta.len()>16*1024*1024 {return Err(format!("Недопустимый файл: {rel}"));}
+                    let bytes=fs::read(&path).map_err(|e|format!("{rel}: {e}"))?;
+                    if git_blob_sha(&bytes)!=expected {return Err(format!("Файл не соответствует закреплённому upstream: {rel}"));}
+                    let dest=dir.0.join(rel);
+                    fs::create_dir_all(dest.parent().ok_or("Некорректный путь")?).map_err(|e|e.to_string())?;
+                    fs::write(dest,bytes).map_err(|e|e.to_string())?;
+                }
+                (dir.0.clone(),args(p))
+            };
+            fs::write(cwd.join("targets.txt"),HOSTS).map_err(|e|e.to_string())?;
             let log=fs::File::create(dir.0.join("runtime.log")).map_err(|e|e.to_string())?;
             let errlog=log.try_clone().map_err(|e|e.to_string())?;
             let job=Job::new()?;
-            let mut command=Command::new(dir.0.join("winws2.exe"));
-            command.current_dir(&dir.0).args(args(p)).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(errlog)).creation_flags(CREATE_NO_WINDOW);
+            let mut command=Command::new(cwd.join("winws2.exe"));
+            command.current_dir(&cwd).env("EXEDIR",&cwd).args(params).stdin(Stdio::null()).stdout(Stdio::from(log)).stderr(Stdio::from(errlog)).creation_flags(CREATE_NO_WINDOW);
             // Restrict inherited DLL search PATH, retain Windows and temp directories.
             if let Some(root)=std::env::var_os("SystemRoot") {command.env("PATH",PathBuf::from(root).join("System32"));}
             let mut child=command.spawn().map_err(|e|format!("winws2: {e}. Для теста нужны права администратора."))?;
@@ -162,7 +199,7 @@ mod native {
 pub async fn dpi_reference_status(app:AppHandle)->ReferenceStatus{
     let state=app.state::<ReferenceState>();
     let r=state.0.lock().await;
-    snapshot(r.as_ref())
+    snapshot(&app,r.as_ref())
 }
 #[tauri::command]
 pub async fn dpi_reference_stop(app:AppHandle)->ReferenceStatus{
@@ -182,7 +219,8 @@ pub async fn dpi_reference_start(app:AppHandle,strategy:String)->Result<Referenc
         let mut r=state.0.lock().await;
         if r.as_ref().is_some_and(|r|!r.job.is_finished()){return Err("Сначала останови текущий профиль.".into());}
         let owner=crate::dpi_lab::authorized(&app,None).await?;
-        let mut worker=tokio::task::spawn_blocking(move||native::Worker::launch(p)).await.map_err(|e|e.to_string())??;
+        let installed=packet_bundle::directory(&app);
+        let mut worker=tokio::task::spawn_blocking(move||native::Worker::launch(p,installed)).await.map_err(|e|e.to_string())??;
         tokio::time::sleep(Duration::from_millis(700)).await;
         if let Some(code)=worker.try_exit()?{return Err(format!("winws2 завершился: {code:?}\n{}",worker.tail()));}
         let result=Arc::new(StdMutex::new(ResultState{message:"Процесс запущен. Эффективность ещё не проверена.".into(),output:worker.tail(),exit_code:None}));
@@ -210,7 +248,7 @@ pub async fn dpi_reference_start(app:AppHandle,strategy:String)->Result<Referenc
             }
         });
         *r=Some(Running{job,profile:strategy,result});
-        Ok(snapshot(r.as_ref()))
+        Ok(snapshot(&app,r.as_ref()))
     }
 }
 
