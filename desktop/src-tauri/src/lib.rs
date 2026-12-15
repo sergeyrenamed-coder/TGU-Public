@@ -14,6 +14,7 @@ mod monitor_report;
 mod monitor_media;
 mod direct_obfuscation;
 mod rnmd_ai;
+const RNMD_VERSION: &str = "0.7.3";
 mod nvidia_http;
 mod nvidia_reply;
 mod dpi;

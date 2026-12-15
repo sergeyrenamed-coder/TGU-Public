@@ -7,6 +7,7 @@ export type AiView = {
   model: string;
   plan: { parts: number; gap_ms: number };
   calls: number; limit: number; waiting: boolean;
+  decisions: number; changes: number; last_batch: string | null;
   last_answer: { parts: number; gap_ms: number; reason: string; explanation?: string } | null;
   problem: string | null;
   suspended: boolean;
@@ -128,9 +129,11 @@ export function NvidiaConsole({ ai, running, active, session }: { ai: AiView; ru
     <div className="panel-heading"><div><h3>Консоль NVIDIA</h3><p>{ai.model} · {status}</p></div>
       <span className="state-pill">API {ai.calls}/{ai.limit}</span>
     </div>
+    <p className="nv-heading">Решений за сеанс {ai.decisions} · изменений настроек {ai.changes}</p>
     {ai.last_answer && <div className="nv-answer">
-      <b>Объяснение модели</b>
-      <p>{ai.last_answer.explanation ?? "Модель вернула параметры без пояснения. Цель указана в журнале."}</p>
+      <b>Последнее решение NVIDIA</b>
+      {ai.last_batch && <p>{ai.last_batch}</p>}
+      <p>{ai.last_answer.explanation ?? "Нет подходящего пояснения. Цель указана в журнале."}</p>
       <details>
         <summary>Показать проверенный JSON</summary>
         <pre>{JSON.stringify(ai.last_answer, null, 2)}</pre>

@@ -85,7 +85,7 @@ mod platform {
             // SAFETY: synchronous handles never cross threads. All wide strings
             // are NUL-terminated and the options point to live DWORD buffers.
             unsafe {
-                let session = handle(WinHttpOpen(wide("TGU-Desktop/0.7.2").as_ptr(), access,
+                let session = handle(WinHttpOpen(wide(&format!("TGU-Desktop/{}", crate::RNMD_VERSION)).as_ptr(), access,
                     ptr::null(), ptr::null(), 0), "открытие сеанса")?;
                 check(WinHttpSetTimeouts(session.0, 5000, 6000, 6000, 20000), "таймауты")?;
                 let connection = handle(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0), "подключение")?;

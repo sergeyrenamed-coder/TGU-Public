@@ -19,7 +19,8 @@ const PROMPT: &str = r#"Return a single JSON object for a paired connection qual
 Fields: parts (integer 1..16), gap_ms (integer 0..15), reason ("baseline", "latency", "timeouts", "retries", "compare", "stable"), explanation (a short user-facing sentence in Russian, under 240 characters). No additional fields.
 Summarize one observed fact and the purpose of the test. Exclude private reasoning, instructions, links, secrets and invented measurements. Never claim access is restored.
 The input contains paired HTTPS measurements. parts is the requested number of writes of the first unchanged TLS record. gap_ms is a delay between writes. For one write use gap_ms=0. Prioritize completed TLS, then HTTP 2xx, then lower latency. HTTP errors are not service success.
-When observations is empty return {"parts":1,"gap_ms":0,"reason":"baseline","explanation":"Проверка API без сетевых замеров. Параметры подключения не меняются."}."#;
+Every request contains measured cycles. Use only these observations. If your parameters match current_plan, explain why you are keeping them. Identical settings do not constitute a new comparison."#;
+const TEST_PROMPT: &str = r#"This is an API format check. Return only this JSON object: {"parts":1,"gap_ms":0,"reason":"baseline","explanation":"Проверка API без сетевых замеров. Параметры подключения не меняются."}"#;
 
 fn entry() -> Result<Entry, String> {
     Entry::new("com.rnmdteam.tgu.desktop.nvidia", "api-key-v1").map_err(|_| STORE_ERROR.into())
@@ -127,31 +128,53 @@ impl Observation {
     }
 }
 
-fn request_body(model: &str, data: &[Observation], repair: bool) -> Value {
+fn completion(model: &str, prompt: &str, input: Value) -> Value {
     let mut body = json!({
         "model": model, "temperature": 0.1, "max_tokens": 512, "stream": false,
         "messages": [
-            {"role": "system", "content": PROMPT},
-            {"role": "user", "content": json!({"observations":data}).to_string()}
+            {"role": "system", "content": prompt},
+            {"role": "user", "content": input.to_string()}
         ]
     });
-    if repair {
-        body["messages"][0]["content"] = json!(format!("{PROMPT}\nThe last answer failed validation. Return only the four JSON fields with a one-sentence public summary. Recheck integer ranges and use zero gap for one write."));
-    }
     nvidia_reply::configure(&mut body, model);
     body
 }
 
-async fn ask(model: &str, observations: &[Observation], repair: bool) -> Result<Decision, Failure> {
+fn test_body(model: &str) -> Value {
+    completion(model, TEST_PROMPT, json!({"mode":"api_check"}))
+}
+
+fn request_body(model: &str, data: &[Observation], repair: bool) -> Value {
+    let mut body = completion(model, PROMPT, json!({
+        "mode": "measurement", "cycle_count": data.len(),
+        "current_plan": data.last().map(|o| o.plan), "observations": data
+    }));
+    if repair {
+        body["messages"][0]["content"] = json!(format!("{PROMPT}\nThe last answer failed validation. Return only the four JSON fields with a one-sentence public summary. Recheck integer ranges and use zero gap for one write."));
+    }
+    body
+}
+
+// Keep the summary with its request even when more cycles finish before the reply.
+fn batch_summary(index: u8, end: u64, data: &[Observation]) -> String {
+    let start = end + 1 - data.len() as u64;
+    let range = if start == end { format!("цикл {end}") } else { format!("циклы {start}–{end}") };
+    let sum = |metric: fn(&Observation) -> usize| data.iter().map(metric).sum::<usize>();
+    format!("Запрос №{index} · {range} · TLS напрямую {}/{} · RNMD {}/{} · HTTP 2xx через RNMD {}/{}",
+        sum(|o| o.direct.tls_ok), sum(|o| o.direct.checks), sum(|o| o.proxy.tls_ok),
+        sum(|o| o.proxy.checks), sum(|o| o.proxy.http_2xx), sum(|o| o.proxy.checks))
+}
+
+async fn ask(model: &str, body: Value) -> Result<Decision, Failure> {
     validate_model(model)?;
     let secret = key()?;
-    let bytes = crate::nvidia_http::post(secret.clone(), request_body(model, observations, repair)).await?;
+    let bytes = crate::nvidia_http::post(secret.clone(), body).await?;
     nvidia_reply::parse(&bytes, &secret)
 }
 
 #[tauri::command]
 pub async fn nvidia_test(model: String) -> Result<String, String> {
-    let decision = ask(&model, &[], false).await.map_err(|e| e.message)?;
+    let decision = ask(&model, test_body(&model)).await.map_err(|e| e.message)?;
     let note = decision.explanation.unwrap_or_default();
     Ok(format!("API ответил. Формат проверен · {}. Настройки не изменены. {note}", decision.plan.label()))
 }
@@ -173,6 +196,8 @@ pub struct Event { at_ms: u64, kind: &'static str, text: String }
 pub struct View {
     model: String, plan: Plan, calls: u8, limit: u8, waiting: bool,
     events: VecDeque<Event>,
+    decisions: u8, changes: u8,
+    last_batch: Option<String>,
     last_answer: Option<Decision>,
     problem: Option<String>,
     suspended: bool,
@@ -181,6 +206,7 @@ pub struct View {
 }
 
 struct Pending {
+    batch: String,
     task: tokio::task::JoinHandle<()>,
     rx: oneshot::Receiver<Result<Decision, Failure>>,
 }
@@ -212,27 +238,37 @@ impl State {
     }
 
     fn apply(&mut self, result: Result<Decision, Failure>) {
+        let batch = self.pending.as_ref().map(|pending| pending.batch.clone());
         self.cancel();
         if self.closed || self.view.suspended { return; }
         let was_retry = self.view.retry_queued;
         self.view.retry_queued = false;
         self.view.can_retry = false;
         match result {
-            Ok(answer) => {
+            Ok(mut answer) => {
                 self.view.problem = None;
+                self.view.last_batch = batch;
+                self.view.decisions += 1;
+                // A stale format-check sentence is not an explanation of measured data.
+                if answer.explanation.as_deref().is_some_and(|s| s.to_lowercase().contains("без сетевых замеров")) {
+                    answer.explanation = None;
+                    self.log("summary", "Пояснение противоречит отправленным замерам и скрыто.".into());
+                }
                 self.log("model", format!("NVIDIA · {}. Цель — {}.", answer.plan.label(), answer.goal));
                 if let Some(summary) = &answer.explanation {
                     self.log("summary", summary.clone());
                 }
                 let changed = self.view.plan != answer.plan;
+                self.view.changes += u8::from(changed);
                 self.view.plan = answer.plan;
                 self.view.last_answer = Some(answer);
                 self.log("action", if changed { "Применено к новым подключениям.".into() }
-                    else { "Оставлены текущие параметры.".into() });
+                    else { "Параметры совпали. Нового сравнения нет.".into() });
             }
             Err(error) => {
                 self.view.plan = Plan::BASE;
                 self.view.last_answer = None;
+                self.view.last_batch = None;
                 self.view.problem = Some(error.message.clone());
                 self.log("error", format!("{} Контрольная отправка.", error.message));
                 if error.format && !was_retry && self.view.calls < MAX_CALLS {
@@ -285,7 +321,8 @@ impl State {
         self.history.push_back(item);
         if self.view.calls >= MAX_CALLS && self.pending.is_none() && !self.concluded && !self.view.suspended {
             self.concluded = true;
-            self.log("limit", "Лимит теста исчерпан. Последние параметры сохранены до остановки RNMD. Монитор продолжает проверку.".into());
+            self.log("limit", format!("Лимит запросов исчерпан. Решений {} · изменений настроек {}. Монитор продолжает проверку.",
+                self.view.decisions, self.view.changes));
         }
     }
 }
@@ -302,6 +339,7 @@ impl Controller {
     fn init(model: String) -> Self {
         let mut state = State {
             view: View { model, plan: Plan::BASE, calls: 0, limit: MAX_CALLS, waiting: false, events: VecDeque::new(),
+                decisions: 0, changes: 0, last_batch: None,
                 last_answer: None, problem: None, suspended: false, retry_queued: false, can_retry: false },
             pending: None, last_request: None, history: VecDeque::new(), closed: false,
             monitor_id: None, cycles: 0, concluded: false,
@@ -345,6 +383,7 @@ impl Controller {
             s.monitor_id = Some(generation);
             s.history.clear();
             s.view.last_answer = None;
+            s.view.last_batch = None;
             s.view.plan = Plan::BASE;
             s.log("probe", "Новая серия замеров · без пауз.".into());
         }
@@ -371,10 +410,13 @@ impl Controller {
         s.view.waiting = true;
         s.last_request = Some(Instant::now());
         let index = s.view.calls;
-        s.log("request", format!("Запрос NVIDIA {index}/{MAX_CALLS} · системный клиент · показатели {} циклов.", data.len()));
+        let batch = batch_summary(index, s.cycles, &data);
+        s.log("request", batch.clone());
         let repair = s.view.retry_queued;
-        let task = tokio::spawn(async move { let _ = tx.send(ask(&model, &data, repair).await); });
-        s.pending = Some(Pending { task, rx });
+        let task = tokio::spawn(async move {
+            let _ = tx.send(ask(&model, request_body(&model, &data, repair)).await);
+        });
+        s.pending = Some(Pending { batch, task, rx });
     }
 }
 
@@ -431,14 +473,61 @@ mod tests {
         for token in ["sensitive.example","192.0.2.1","PRIVATE","Bearer"] { assert!(!body.contains(token)); }
     }
 
+    fn sample() -> Observation {
+        let totals = Totals { checks: 9, tls_ok: 1, tls_timeouts: 8, ..Default::default() };
+        Observation { plan: Plan::BASE, direct: totals.clone(), proxy: totals }
+    }
+
+    #[test]
+    fn format_check_never_enters_live_or_repair_requests() {
+        let model = nvidia_reply::NEMOTRON;
+        let check = test_body(model);
+        assert!(check.to_string().contains("без сетевых замеров"));
+        assert!(!check.to_string().contains("observations"));
+        for n in [1, 5, 8, 12, 16] {
+            let data = vec![sample(); n];
+            for repair in [false, true] {
+                let body = request_body(model, &data, repair);
+                assert!(!body.to_string().contains("без сетевых замеров"));
+                assert!(!body.to_string().contains("api_check"));
+                let input: Value = serde_json::from_str(body["messages"][1]["content"].as_str().unwrap()).unwrap();
+                assert_eq!(input["mode"], "measurement");
+                assert_eq!(input["cycle_count"], n);
+                assert_eq!(input["observations"].as_array().unwrap().len(), n);
+                assert_eq!(input["current_plan"], json!(Plan::BASE));
+            }
+        }
+        let summary = batch_summary(2, 5, &vec![sample(); 5]);
+        assert!(summary.contains("циклы 1–5") && summary.contains("RNMD 5/45"));
+        assert!(batch_summary(5, 29, &vec![sample(); 24]).contains("циклы 6–29"));
+    }
+
+    #[test]
+    fn repeated_baseline_is_one_configuration_and_five_decisions() {
+        let c = Controller::init(nvidia_reply::NEMOTRON.into());
+        c.begin(1);
+        let mut s = c.state();
+        for n in 1..=MAX_CALLS {
+            s.view.calls = n;
+            s.apply(nvidia_reply::parse(&wrap(r#"{"parts":1,"gap_ms":0,"reason":"baseline","explanation":"Проверка API без сетевых замеров. Параметры подключения не меняются."}"#), ""));
+        }
+        s.observe(sample());
+        assert_eq!((s.view.decisions, s.view.changes), (5, 0));
+        assert_eq!(s.view.plan, Plan::BASE);
+        assert!(s.view.last_answer.as_ref().unwrap().explanation.is_none());
+        assert!(!serde_json::to_string(&s.view).unwrap().contains("без сетевых замеров"));
+        assert!(s.view.events.back().unwrap().text.contains("изменений настроек 0"));
+        assert!(!s.due());
+    }
+
     #[test]
     fn nemotron_uses_schema_without_changing_other_backends() {
-        let body = request_body(nvidia_reply::NEMOTRON, &[], false);
+        let body = request_body(nvidia_reply::NEMOTRON, &[sample()], false);
         assert_eq!(body["response_format"]["type"], "json_schema");
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
         assert_eq!(body["response_format"]["json_schema"]["schema"]["additionalProperties"], false);
         assert!(body["messages"][0]["content"].as_str().unwrap().contains("explanation"));
-        let fallback = request_body("other/model", &[], true);
+        let fallback = request_body("other/model", &[sample()], true);
         assert!(fallback.get("response_format").is_none());
         assert!(fallback.get("chat_template_kwargs").is_none());
     }
@@ -494,16 +583,19 @@ mod tests {
         let queue = || {
             let (tx, rx) = oneshot::channel();
             let task = tokio::spawn(async {});
-            c.state().pending = Some(Pending { task, rx });
+            c.state().pending = Some(Pending { batch: "cycle-1".into(), task, rx });
             tx.send(Ok(Decision { plan: next, goal: "test", reason: "compare".into(), explanation: None })).unwrap();
         };
         assert_eq!(c.begin(10), Plan::BASE);
         queue();
         assert_eq!(c.plan(), Plan::BASE);
         assert_eq!(c.begin(10), next);
+        assert_eq!(c.view().last_batch.as_deref(), Some("cycle-1"));
+        assert_eq!(c.view().changes, 1);
         queue();
         c.pause();
         assert_eq!(c.begin(11), Plan::BASE);
+        assert!(c.view().last_batch.is_none());
         queue();
         c.close();
         assert_eq!(c.begin(11), Plan::BASE);

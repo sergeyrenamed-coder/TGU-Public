@@ -215,7 +215,7 @@ impl Report {
         use std::fmt::Write;
         let when = chrono::DateTime::from_timestamp_millis(generated_at_ms as i64)
             .map(|t| t.format("%d.%m.%Y %H:%M UTC").to_string()).unwrap_or_default();
-        let mut out = format!("RNMD 0.6 · Сетевой отчёт за сеанс · {when}\nYouTube и Discord · названия сетей выбраны вручную\n\n");
+        let mut out = format!("RNMD {} · Сетевой отчёт за сеанс · {when}\nYouTube и Discord · названия сетей выбраны вручную\n\n", crate::RNMD_VERSION);
         if self.comparisons.is_empty() {
             out.push_str("Для сравнения выбери две разные сети в одном режиме до закрытия приложения.\n");
         }
