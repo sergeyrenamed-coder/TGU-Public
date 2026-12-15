@@ -4,8 +4,10 @@ import sharp from 'sharp';
 const out = 'installer/generated/brand';
 fs.mkdirSync(out, {recursive:true});
 const logo = fs.readFileSync('public/tgu-icon.svg');
-const mark = await sharp(logo).resize(108,108).png().toBuffer();
-const badge = await sharp(logo).resize(58,58).removeAlpha().raw().toBuffer({resolveWithObject:true});
+const appIcon = await sharp(logo).resize(512,512,{fit:'fill',kernel:'lanczos3'}).png().toBuffer();
+fs.writeFileSync(out+'/app-icon.png',appIcon);
+const mark = await sharp(appIcon).resize(108,108,{kernel:'lanczos3'}).png().toBuffer();
+const badge = await sharp(appIcon).resize(58,58,{kernel:'lanczos3'}).removeAlpha().raw().toBuffer({resolveWithObject:true});
 const width=164, height=314;
 const artwork = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
 <rect width="164" height="314" fill="#000"/>

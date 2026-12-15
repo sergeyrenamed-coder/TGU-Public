@@ -1,6 +1,10 @@
-# TGU Desktop 0.4.8
+# TGU Desktop 0.4.9
 
 Windows desktop client for Telegram connectivity and optional system-wide DPI strategies.
+
+## Branding
+
+The Android launcher vector at `android/app/src/main/res/drawable/ic_launcher.xml` is the canonical TGU icon. CI derives the Desktop titlebar mark, multi-resolution Windows `.ico`, tray/window icon and installer artwork from that exact vector. The custom installer embeds the same 512px render to avoid low-resolution scaling.
 
 ## Stack
 

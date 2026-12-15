@@ -131,7 +131,7 @@ function DpiIcon({ size = 24, className }: { size?: number; className?: string }
 function App() {
   const [section, setSection] = useState<Section>("overview");
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.8");
+  const [appVersion, setAppVersion] = useState("0.4.9");
   const [rnmdAccount, setRnmdAccount] = useState<RnmdAccount | null>(null);
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [reference, setReference] = useState<ReferenceStatus | null>(null);

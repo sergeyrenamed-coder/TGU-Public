@@ -52,15 +52,15 @@ jobs:
       - name: Install Node dependencies
         run: npm install
 
-      - name: Check TypeScript and build frontend
-        run: npm run build
-
-      - name: Generate Windows icon
+      - name: Generate shared branding from Android launcher icon
         shell: pwsh
         run: |
           npm install --no-save sharp png-to-ico
-          node --input-type=module -e "import sharp from 'sharp'; import pngToIco from 'png-to-ico'; import fs from 'node:fs'; const png = await sharp('public/tgu-icon.svg').resize(256, 256).png().toBuffer(); fs.mkdirSync('src-tauri/icons', { recursive: true }); fs.writeFileSync('src-tauri/icons/icon.ico', await pngToIco(png));"
+          node installer/sync-branding.mjs
           if (-not (Test-Path "src-tauri/icons/icon.ico")) { throw "Windows icon was not generated" }
+
+      - name: Check TypeScript and build frontend
+        run: npm run build
 
       - name: Prepare pinned Windows component catalog
         if: github.ref == 'refs/heads/feature/windows-dpi-core'
@@ -94,6 +94,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TGU-Desktop-Setup-${{ github.sha }}
-          path: desktop/installer/out/TGU-Desktop-0.4.8-Setup-x64.exe
+          path: desktop/installer/out/TGU-Desktop-0.4.9-Setup-x64.exe
           if-no-files-found: error
           retention-days: 14

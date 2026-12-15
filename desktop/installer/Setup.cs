@@ -4,6 +4,7 @@ using System;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Drawing2D;
 using System.IO;
 using System.Reflection;
 using System.Windows.Forms;
@@ -11,8 +12,8 @@ using System.Windows.Forms;
 [assembly: AssemblyTitle("TGU Desktop Setup")]
 [assembly: AssemblyCompany("RNMDTEAM")]
 [assembly: AssemblyProduct("TGU Desktop")]
-[assembly: AssemblyVersion("0.4.8.0")]
-[assembly: AssemblyFileVersion("0.4.8.0")]
+[assembly: AssemblyVersion("0.4.9.0")]
+[assembly: AssemblyFileVersion("0.4.9.0")]
 
 internal static class Installer
 {
@@ -91,6 +92,7 @@ internal sealed class SetupWindow : Form
     private int tick;
     private Point dragOrigin;
     private bool dragging;
+    private Bitmap appIcon;
 
     internal SetupWindow()
     {
@@ -103,8 +105,13 @@ internal sealed class SetupWindow : Form
         Font = new Font("Segoe UI", 10F);
         AutoScaleMode = AutoScaleMode.Dpi;
         DoubleBuffered = true;
+        SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer, true);
+        UpdateStyles();
         using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("TguIcon")) {
             if (stream != null) using (Icon icon = new Icon(stream)) Icon = (Icon)icon.Clone();
+        }
+        using (Stream stream = Assembly.GetExecutingAssembly().GetManifestResourceStream("TguAppIconPng")) {
+            if (stream != null) using (Image image = Image.FromStream(stream)) appIcon = new Bitmap(image);
         }
 
         Panel titlebar = new Panel { Location = new Point(1,1), Size = new Size(638,48), BackColor = Surface };
@@ -125,10 +132,13 @@ internal sealed class SetupWindow : Form
         Panel logo = new Panel { Location = new Point(34, 76), Size = new Size(78,78), BackColor = Color.Black };
         logo.Paint += delegate(object sender, PaintEventArgs e) {
             using (Pen pen = new Pen(Line)) e.Graphics.DrawRectangle(pen, 0, 0, 77, 77);
-            if (Icon != null) e.Graphics.DrawIcon(Icon, new Rectangle(9,9,60,60));
+            e.Graphics.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            e.Graphics.SmoothingMode = SmoothingMode.HighQuality;
+            e.Graphics.PixelOffsetMode = PixelOffsetMode.HighQuality;
+            if (appIcon != null) e.Graphics.DrawImage(appIcon, new Rectangle(9,9,60,60), 0, 0, appIcon.Width, appIcon.Height, GraphicsUnit.Pixel);
         };
         Controls.Add(logo);
-        Controls.Add(MakeLabel("TGU DESKTOP   /   0.4.8", 132, 82, 465, 22, 10, true, Muted));
+        Controls.Add(MakeLabel("TGU DESKTOP   /   0.4.9", 132, 82, 465, 22, 10, true, Muted));
         Controls.Add(MakeLabel("Установка", 130, 105, 465, 43, 26, true, Color.White));
 
         Panel divider = new Panel { Location = new Point(34,173), Size = new Size(572,1), BackColor = Line };
@@ -251,7 +261,7 @@ internal sealed class SetupWindow : Form
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) { timer.Dispose(); worker.Dispose(); }
+        if (disposing) { if (appIcon != null) appIcon.Dispose(); timer.Dispose(); worker.Dispose(); }
         base.Dispose(disposing);
     }
 }

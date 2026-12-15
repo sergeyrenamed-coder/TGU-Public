@@ -3,8 +3,8 @@
 AppId=com.rnmdteam.tgu.desktop
 AppName=TGU Desktop
 AppPublisher=RNMDTEAM
-AppVersion=0.4.8
-VersionInfoVersion=0.4.8.0
+AppVersion=0.4.9
+VersionInfoVersion=0.4.9.0
 DefaultDirName={autopf}\TGU Desktop
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os

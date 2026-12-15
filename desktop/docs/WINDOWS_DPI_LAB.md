@@ -1,10 +1,10 @@
-# TGU Desktop — DPI (0.4.8)
+# TGU Desktop — DPI (0.4.9)
 
 The DPI page is a single on/off control backed by the pinned Flowseal 2.0.0 strategy catalog. The former driver-check and local TLS Lab screens are no longer part of the Desktop interface.
 
 ## Install and permissions
 
-1. Run `TGU-Desktop-0.4.8-Setup-x64.exe`.
+1. Run `TGU-Desktop-0.4.9-Setup-x64.exe`.
 2. The installer places the application in `%ProgramFiles%\\TGU Desktop` and keeps the strategy catalog in `%APPDATA%\\com.rnmdteam.tgu.desktop\\dpi\\flowseal-2.0.0`.
 3. DPI and all its components are included and installed automatically; no component selection or download is needed.
 4. TGU Desktop requests administrator privileges through its Windows application manifest. Windows shows a UAC confirmation on every launch; if it is declined, the application does not start elevated.
