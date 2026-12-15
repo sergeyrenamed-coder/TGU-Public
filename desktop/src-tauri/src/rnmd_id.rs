@@ -9,6 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 // Serialize session refresh and storage operations across UI and lab worker.
 static AUTH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+#[cfg(not(windows))]
 use tauri_plugin_opener::OpenerExt;
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpListener};
 use url::Url;
@@ -280,6 +281,18 @@ pub async fn rnmd_login(app: AppHandle) -> Result<Account, String> {
         .append_pair("code_challenge", &challenge)
         .append_pair("code_challenge_method", "s256")
         .append_pair("state", &state);
+    #[cfg(windows)]
+    {
+        // TGU Desktop is elevated for WinDivert. Delegate URL handling to the unelevated Windows shell.
+        let explorer = std::env::var_os("WINDIR")
+            .map(|root| std::path::PathBuf::from(root).join("explorer.exe"))
+            .unwrap_or_else(|| std::path::PathBuf::from("explorer.exe"));
+        std::process::Command::new(explorer)
+            .arg(url.as_str())
+            .spawn()
+            .map_err(|_| "Не удалось открыть браузер для RNMD ID.".to_string())?;
+    }
+    #[cfg(not(windows))]
     app.opener().open_url(url.as_str(), None::<&str>)
         .map_err(|_| "Не удалось открыть браузер для RNMD ID.".to_string())?;
     let code = read_callback(listener, state).await?;

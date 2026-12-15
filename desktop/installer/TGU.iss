@@ -80,6 +80,26 @@ var
   ResultCode: Integer;
 begin
   Result := '';
+  if WizardIsComponentSelected('packet') then begin
+    Downloads.Clear;
+    Downloads.Show;
+    try
+      try
+        EnsureBinary('winws2.exe', '{#Hash0}');
+        EnsureBinary('cygwin1.dll', '{#Hash1}');
+        EnsureBinary('WinDivert.dll', '{#Hash2}');
+        EnsureBinary('WinDivert64.sys', '{#Hash3}');
+        Downloads.Download;
+      except
+        Result := 'Не удалось подготовить Flowseal. Проверь доступ к GitHub или выбери установку только TGU Desktop.' + #13#10 + GetExceptionMessage;
+      end;
+    finally
+      Downloads.Hide;
+    end;
+    if Result <> '' then exit;
+  end;
+
+  { Stage required binaries first; only remove the old client after downloads succeed. }
   LegacyDir := ExpandConstant('{localappdata}\Programs\TGU Desktop');
   if CompareText(LegacyDir, ExpandConstant('{app}')) <> 0 then begin
     LegacyUninstaller := AddBackslash(LegacyDir) + 'unins000.exe';
@@ -93,21 +113,5 @@ begin
         exit;
       end;
     end;
-  end;
-  if not WizardIsComponentSelected('packet') then exit;
-  Downloads.Clear;
-  Downloads.Show;
-  try
-    try
-      EnsureBinary('winws2.exe', '{#Hash0}');
-      EnsureBinary('cygwin1.dll', '{#Hash1}');
-      EnsureBinary('WinDivert.dll', '{#Hash2}');
-      EnsureBinary('WinDivert64.sys', '{#Hash3}');
-      Downloads.Download;
-    except
-      Result := 'Не удалось подготовить Flowseal. Проверь доступ к GitHub или выбери установку только TGU Desktop.' + #13#10 + GetExceptionMessage;
-    end;
-  finally
-    Downloads.Hide;
   end;
 end;
