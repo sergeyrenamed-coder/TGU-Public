@@ -11,9 +11,12 @@ if ($LASTEXITCODE) { throw 'Checkout failed' }
 if ((Get-AuthenticodeSignature "$vendor\bin\WinDivert64.sys").Status -ne 'Valid') { throw 'Invalid driver signature' }
 node installer/prepare.mjs $vendor
 if ($LASTEXITCODE) { throw 'Catalog build failed' }
+node installer/brand.mjs
+if ($LASTEXITCODE) { throw 'Installer branding build failed' }
 $fixture = Join-Path $env:RUNNER_TEMP 'tgu-fixture'
 Copy-Item 'installer/generated/packet' $fixture -Recurse
 foreach ($name in 'winws2.exe','cygwin1.dll','WinDivert.dll','WinDivert64.sys') {
     Copy-Item "$vendor\bin\$name" "$fixture\bin\$name"
+    Copy-Item "$vendor\bin\$name" "installer/generated/packet/bin/$name"
 }
 "TGU_CI_PACKET_FIXTURE=$fixture" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8

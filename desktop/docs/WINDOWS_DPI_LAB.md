@@ -1,15 +1,15 @@
-# TGU Desktop — DPI (0.4.6)
+# TGU Desktop — DPI (0.4.7)
 
 The DPI page is a single on/off control backed by the pinned Flowseal 2.0.0 strategy catalog. The former driver-check and local TLS Lab screens are no longer part of the Desktop interface.
 
 ## Install and permissions
 
-1. Run `TGU-Desktop-0.4.6-Setup-x64.exe`.
+1. Run `TGU-Desktop-0.4.7-Setup-x64.exe`.
 2. The installer places the application in `%ProgramFiles%\\TGU Desktop` and keeps the strategy catalog in `%APPDATA%\\com.rnmdteam.tgu.desktop\\dpi\\flowseal-2.0.0`.
-3. Select the full setup type or the optional **DPI · Flowseal 2.0.0** component.
+3. DPI and all its components are included and installed automatically; no component selection or download is needed.
 4. TGU Desktop requests administrator privileges through its Windows application manifest. Windows shows a UAC confirmation on every launch; if it is declined, the application does not start elevated.
 
-The previous per-user application folder at `%LOCALAPPDATA%\\Programs\\TGU Desktop` is removed during migration when its uninstaller is present. The Roaming app data and strategy catalog are preserved.
+If upgrading from the old per-user application at `%LOCALAPPDATA%\\Programs\\TGU Desktop`, uninstall it manually via Windows Settings before running the new installer.
 
 ## Automatic strategy selection
 
@@ -25,11 +25,11 @@ The scan is network-dependent and may take a few minutes. If no profile improves
 
 Flowseal uses WinDivert and applies packet handling at the Windows network level. Its strategies may affect more than the browser, including games, launchers and anti-cheat software. Test on a safe connection, avoid running competitive games during initial selection, and turn DPI off if another application becomes unstable. Game compatibility is not guaranteed.
 
-Do not disable Secure Boot, antivirus or Windows driver-signature enforcement. The catalog is pinned to a specific upstream revision; the installer validates the catalog and binary hashes and checks the WinDivert driver signature.
+Do not disable Secure Boot, antivirus or Windows driver-signature enforcement. The catalog is pinned to a specific upstream revision; CI validates catalog and bundled binary hashes and checks the WinDivert driver signature before packaging.
 
 ## Troubleshooting
 
-- **Flowseal component not found:** rerun the installer and select **DPI · Flowseal 2.0.0**.
+- **Flowseal component not found:** rerun the full installer to repair the included DPI component.
 - **UAC was declined:** close the installer or launch TGU again and approve the Windows prompt.
 - **Control site is unavailable:** check the general internet connection before running auto-selection.
 - **No profile improves connectivity:** DPI remains off. This network may not benefit from the bundled strategies.

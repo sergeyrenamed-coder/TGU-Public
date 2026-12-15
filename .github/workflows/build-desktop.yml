@@ -94,6 +94,6 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: TGU-Desktop-Setup-${{ github.sha }}
-          path: desktop/installer/out/TGU-Desktop-0.4.6-Setup-x64.exe
+          path: desktop/installer/out/TGU-Desktop-0.4.7-Setup-x64.exe
           if-no-files-found: error
           retention-days: 14

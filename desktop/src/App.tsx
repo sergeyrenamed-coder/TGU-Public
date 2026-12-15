@@ -119,10 +119,19 @@ const initialStatus: EngineStatus = {
   failure_streak: 0, switch_count: 0, standby_count: 0, standby_scanning: false
 };
 
+// Monochrome bypass-arrow mark, adapted as a crisp vector for small UI sizes.
+function DpiIcon({ size = 24, className }: { size?: number; className?: string }) {
+  return <svg width={size} height={size} viewBox="0 0 32 32" fill="none" className={className} aria-hidden="true" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round">
+    <path d="M2 18h4c4 0 4-8 9-8h3c5 0 5 8 9 8h3m-4-4 4 4-4 4"/>
+    <rect x="11" y="17" width="10" height="8" rx="1"/>
+    <path d="m12 23 5-5m0 6 3-3" strokeWidth="1.6"/>
+  </svg>;
+}
+
 function App() {
   const [section, setSection] = useState<Section>("overview");
   const [sidebarExpanded, setSidebarExpanded] = useState(false);
-  const [appVersion, setAppVersion] = useState("0.4.6");
+  const [appVersion, setAppVersion] = useState("0.4.7");
   const [rnmdAccount, setRnmdAccount] = useState<RnmdAccount | null>(null);
   const [rnmdBusy, setRnmdBusy] = useState(false);
   const [reference, setReference] = useState<ReferenceStatus | null>(null);
@@ -163,7 +172,7 @@ function App() {
       }
       const candidates = current.profiles.filter(profile => profile.id.startsWith("flowseal-"));
       if (!current.available || candidates.length === 0) {
-        throw new Error("Компонент Flowseal не найден. Повтори установку TGU Desktop и выбери компонент DPI / Flowseal 2.0.0.");
+        throw new Error("Компонент DPI не найден. Переустанови TGU Desktop.");
       }
       const reachable = (check?: HttpsCheck) => {
         const status = check?.http_status;
@@ -444,7 +453,7 @@ function App() {
         title={!sidebarExpanded ? item.label : undefined} aria-label={item.label}
         aria-current={section === item.id ? "page" : undefined}
         className={section === item.id ? "nav-item active" : "nav-item"}
-        onClick={() => setSection(item.id)}><Icon className="nav-icon" size={19} strokeWidth={1.8}/><span className="nav-text">{item.label}</span></button>; })}{rnmdAccount?.has_tgu_plus && <button type="button" className={section === "dpi" ? "nav-item active" : "nav-item"} title="DPI" aria-label="DPI" onClick={() => setSection("dpi")}><Activity className="nav-icon" size={19}/><span className="nav-text">DPI</span></button>}</nav>
+        onClick={() => setSection(item.id)}><Icon className="nav-icon" size={19} strokeWidth={1.8}/><span className="nav-text">{item.label}</span></button>; })}{rnmdAccount?.has_tgu_plus && <button type="button" className={section === "dpi" ? "nav-item active" : "nav-item"} title="DPI" aria-label="DPI" onClick={() => setSection("dpi")}><DpiIcon className="nav-icon" size={19}/><span className="nav-text">DPI</span></button>}</nav>
       <div className="sidebar-bottom">
         <button type="button" title={!sidebarExpanded ? "RNMD ID" : undefined} aria-label="RNMD ID" className={section === "account" ? "nav-item active" : "nav-item"} onClick={() => setSection("account")}>
           <UserRound className="nav-icon" size={19}/><span className="nav-text">{rnmdAccount?.display_name || "RNMD ID"}</span></button>
@@ -479,23 +488,23 @@ function App() {
           </section>
         </> : section === "dpi" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">RNMD / WINDOWS · TGU+</div><h1>DPI</h1><p>Автоматический подбор и запуск лучшей стратегии Flowseal для текущей сети.</p></div>
+            <div><div className="eyebrow">RNMD / WINDOWS · TGU+</div><h1>DPI</h1></div>
           </div>
           <section className="direct-card">
             <div className="direct-heading">
               <div className="status-main">
-                <div className={reference?.active && !dpiBusy ? "direct-symbol on" : "direct-symbol"}><Power size={27}/></div>
+                <div className={reference?.active && !dpiBusy ? "direct-symbol on" : "direct-symbol"}><DpiIcon size={29}/></div>
                 <div>
                   <h2>{dpiBusy ? "Подбираем стратегию DPI" : reference?.active ? "DPI включён" : "DPI выключен"}</h2>
                   <p>{dpiBusy && dpiProgress ? "Проверка " + dpiProgress.current + "/" + dpiProgress.total + " · " + dpiProgress.label : reference?.active ? "Стратегия: " + (flowsealProfiles.find(profile => profile.id === reference.strategy)?.label ?? reference.strategy ?? "Flowseal") : "Автоподбор под текущую сеть"}</p>
                 </div>
               </div>
-              <button className={reference?.active && !dpiBusy ? "button secondary" : "button primary"} disabled={dpiBusy || !rnmdAccount?.has_tgu_plus || (!reference?.active && (!reference?.available || flowsealProfiles.length === 0))} onClick={() => void toggleDpi()}>{dpiBusy ? "Подбор…" : reference?.active ? "Выключить" : "Включить"}</button>
+              <button className={reference?.active && !dpiBusy ? "button secondary" : "button primary"} disabled={dpiBusy || !rnmdAccount?.has_tgu_plus || (!reference?.active && (!reference?.available || flowsealProfiles.length === 0))} onClick={() => void toggleDpi()}><DpiIcon size={16}/>{dpiBusy ? "Подбор…" : reference?.active ? "Выключить" : "Включить"}</button>
             </div>
             {dpiProgress && <div className="panel-footer"><span>Проверено стратегий: {dpiProgress.current - 1} из {dpiProgress.total}</span><button type="button" className="button secondary" onClick={cancelDpiAuto}>Отменить подбор</button></div>}
             {dpiSummary && <p role="status">{dpiSummary}</p>}
             {dpiError && <p role="alert">{dpiError}</p>}
-            {!reference?.available || flowsealProfiles.length === 0 ? <p>Компонент Flowseal не установлен. Повтори установку TGU Desktop и выбери компонент DPI / Flowseal 2.0.0.</p> : <p>При подборе TGU по очереди проверяет {flowsealProfiles.length} профилей на YouTube и Discord, сравнивает результат с прямым подключением и оставляет лучший. Профили Flowseal используют системный WinDivert и могут влиять на другие приложения, включая игры.</p>}
+            {reference && (!reference.available || flowsealProfiles.length === 0) && <div className="proxy-unsupported">Компонент DPI недоступен. Переустанови TGU Desktop.</div>}
             {reference?.exit_code !== null && reference?.exit_code !== undefined && <p>{reference.message} · Exit {reference.exit_code}</p>}
           </section>
         </> : section === "settings" ? <>

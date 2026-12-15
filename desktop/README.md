@@ -1,4 +1,4 @@
-# TGU Desktop 0.4.6
+# TGU Desktop 0.4.7
 
 Windows desktop client for Telegram connectivity and optional system-wide DPI strategies.
 
@@ -31,7 +31,7 @@ Flowseal uses WinDivert and applies packet filtering at the Windows network leve
 
 The Windows executable requests administrator privileges in its embedded manifest. Windows displays a UAC confirmation whenever TGU Desktop is launched. The installer places the executable in `%ProgramFiles%\\TGU Desktop`; the per-user Flowseal catalog and app data remain under `%APPDATA%\\com.rnmdteam.tgu.desktop`. This keeps the elevated executable in a protected directory while preserving the per-user strategy folder.
 
-The installer can migrate the previous per-user installation from `%LOCALAPPDATA%\\Programs\\TGU Desktop`. User data under Roaming is preserved. Choose the full installation or the optional DPI / Flowseal component to install the strategy catalog.
+The branded installer always includes the pinned Flowseal component and requires no downloads during setup. Before upgrading from an old per-user installation at `%LOCALAPPDATA%\\Programs\\TGU Desktop`, uninstall that version manually through Windows Settings. The installer never executes a legacy user-writable uninstaller with elevated rights.
 
 ## Development
 
@@ -46,7 +46,7 @@ On Windows, development builds also request administrator privileges because the
 
 ## Third-party notices
 
-The MIT notice for the adapted Android WebSocket bridge is preserved in [third_party/licenses/tg-ws-proxy-android-MIT.txt](third_party/licenses/tg-ws-proxy-android-MIT.txt). Flowseal files are imported from a pinned upstream revision; the catalog records SHA-256 hashes and the installer validates downloaded binary hashes and the WinDivert driver signature.
+The MIT notice for the adapted Android WebSocket bridge is preserved in [third_party/licenses/tg-ws-proxy-android-MIT.txt](third_party/licenses/tg-ws-proxy-android-MIT.txt). Flowseal files are imported from a pinned upstream revision; the catalog records SHA-256 hashes and CI validates bundled file hashes and the WinDivert driver signature before packaging.
 
 ## Community network
 

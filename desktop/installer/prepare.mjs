@@ -73,7 +73,7 @@ const data=Buffer.from(JSON.stringify({revision,files,profiles},null,2)+'\n');
 write('packet/catalog.json',data);
 write('packet/LICENSE-Flowseal.txt',fs.readFileSync(path.join(source,'LICENSE.txt')));
 write('packet/SOURCE.txt','Flowseal 2.0.0\nhttps://github.com/Flowseal/zapret-discord-youtube/tree/'+revision+
-  '\nTGU imports the General and ALT profiles as data. Windows binaries are fetched directly from that revision at setup.\n');
+  '\nTGU imports the General and ALT profiles as data. Windows binaries are bundled at build time from that pinned revision.\n');
 const defines=binaries.map((name,i)=>'#define Hash'+i+' "'+files['bin/'+name]+'"').join('\n');
 write('vendor.iss','#define VendorRev "'+revision+'"\n'+defines+'\n');
 fs.appendFileSync(process.env.GITHUB_ENV,'TGU_PACKET_CATALOG_SHA256='+hash(data)+'\n');

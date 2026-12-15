@@ -4,9 +4,14 @@ if (!(Test-Path $compiler)) {
     choco install innosetup --yes --no-progress --version=6.4.3
     if ($LASTEXITCODE) { throw 'Inno Setup installation failed' }
 }
+$bundleRoot = 'installer/generated/packet'
+$bundle = Get-Content "$bundleRoot/catalog.json" -Raw | ConvertFrom-Json
+foreach ($f in $bundle.files.PSObject.Properties) {
+    if ((Get-FileHash (Join-Path $bundleRoot $f.Name)).Hash -ne $f.Value) { throw "Installer input mismatch: $($f.Name)" }
+}
 & $compiler 'installer\TGU.iss'
 if ($LASTEXITCODE) { throw 'Installer compilation failed' }
-$setup = (Resolve-Path 'installer\out\TGU-Desktop-0.4.6-Setup-x64.exe').Path
+$setup = (Resolve-Path 'installer\out\TGU-Desktop-0.4.7-Setup-x64.exe').Path
 $root = Join-Path ([Environment]::GetFolderPath('ApplicationData')) 'com.rnmdteam.tgu.desktop'
 $bin = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'TGU Desktop'
 $packet = Join-Path $root 'dpi\flowseal-2.0.0'
