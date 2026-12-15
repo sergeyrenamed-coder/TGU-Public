@@ -123,7 +123,7 @@ fn decode(text: &str, secret: &str) -> Result<Decision, Failure> {
     })
 }
 
-pub fn parse(body: &[u8], secret: &str) -> Result<Decision, Failure> {
+pub(crate) fn message_text(body: &[u8]) -> Result<String, Failure> {
     let root: Value = serde_json::from_slice(body).map_err(|_| invalid("NVIDIA вернула повреждённый ответ API."))?;
     let choice = root.pointer("/choices/0").ok_or_else(|| invalid("Нет результата в choices[0]."))?;
     match choice["finish_reason"].as_str() {
@@ -146,7 +146,11 @@ pub fn parse(body: &[u8], secret: &str) -> Result<Decision, Failure> {
         _ => String::new(),
     };
     if text.trim().is_empty() { return Err(invalid("NVIDIA не вернула итоговый текст в message.content.")); }
-    decode(&text, secret)
+    Ok(text)
+}
+
+pub fn parse(body: &[u8], secret: &str) -> Result<Decision, Failure> {
+    decode(&message_text(body)?, secret)
 }
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ mod monitor_report;
 mod monitor_media;
 mod direct_obfuscation;
 mod rnmd_ai;
-const RNMD_VERSION: &str = "0.8.0";
+mod rnmd_replay;
+const RNMD_VERSION: &str = "0.9.0";
 mod nvidia_http;
 mod nvidia_reply;
 mod dpi;
@@ -27,6 +28,7 @@ mod system_pac;
 pub fn run() {
     tauri::Builder::default()
         .manage(engine::EngineState::default())
+        .manage(rnmd_replay::ReplayState::default())
         .manage(network_monitor::NetworkMonitorState::default())
         .manage(direct_obfuscation::DirectState::default())
         .manage(dpi_lab::LabState::default())
@@ -49,6 +51,9 @@ pub fn run() {
             rnmd_ai::nvidia_delete_key,
             rnmd_ai::nvidia_test,
             rnmd_ai::nvidia_retry,
+            rnmd_replay::replay_start,
+            rnmd_replay::replay_status,
+            rnmd_replay::replay_stop,
             direct_obfuscation::direct_engine_status,
             direct_obfuscation::direct_engine_baseline,
             direct_obfuscation::direct_engine_start,

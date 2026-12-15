@@ -37,6 +37,7 @@ aes-gcm = "0.10"
 
 sha1 = "0.10"
 fs2 = "0.4"
+rhai = { version = "1.23.4", features = ["only_i64", "no_float", "no_module", "no_function", "no_index", "no_object"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 
 [target.'cfg(windows)'.dependencies]

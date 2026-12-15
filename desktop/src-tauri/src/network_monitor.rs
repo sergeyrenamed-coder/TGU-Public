@@ -218,7 +218,7 @@ fn view(shared: &Shared) -> NetworkMonitorView {
     }
 }
 
-fn export_path(app: &AppHandle) -> Result<PathBuf, String> {
+pub(crate) fn export_path(app: &AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir()
         .map_err(|error| format!("App data directory: {error}"))?
         .join("network-monitor");

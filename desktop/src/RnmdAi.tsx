@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { RnmdReplay } from "./RnmdReplay";
 
 export const DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 
@@ -99,6 +100,7 @@ export function NvidiaSettings({ model, setModel, locked, consent, setConsent }:
         onChange={e => setConsent(e.currentTarget.checked)}/>
       <span>Разрешаю отправлять в NVIDIA сводные показатели, параметры и последние 8 оценок для выбранной метки сети. В SQLite на этом ПК хранится до 100 оценок на метку. Адреса, метка и содержимое соединений в запрос не входят.</span>
     </label>
+    <RnmdReplay model={model} disabled={locked || busy || !present || dirty || !model.trim()}/>
   </div>;
 }
 

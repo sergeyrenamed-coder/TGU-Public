@@ -30,7 +30,7 @@ fn entry() -> Result<Entry, String> {
     Entry::new("com.rnmdteam.tgu.desktop.nvidia", "api-key-v1").map_err(|_| STORE_ERROR.into())
 }
 
-fn key() -> Result<String, String> {
+pub(crate) fn key() -> Result<String, String> {
     entry()?.get_password().map_err(|e| match e {
         KeyError::NoEntry => NO_KEY.into(),
         _ => STORE_ERROR.into(),
@@ -63,7 +63,7 @@ pub fn nvidia_delete_key() -> Result<(), String> {
     }
 }
 
-fn validate_model(model: &str) -> Result<(), String> {
+pub(crate) fn validate_model(model: &str) -> Result<(), String> {
     let valid = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b));
     if model.len() > 120 || !model.split_once('/').is_some_and(|(a,b)| valid(a) && valid(b)) {
         return Err("Укажи идентификатор модели в формате автор/модель.".into());
