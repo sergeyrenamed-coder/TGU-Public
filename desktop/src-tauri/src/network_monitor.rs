@@ -72,7 +72,7 @@ fn update_summary(shared: &Shared, path: &PathBuf, snapshot: &DiagnosticsSnapsho
     let comparison = read_lock(&shared.report);
     let report = serde_json::json!({
         "network_comparison": &comparison,
-        "monitor_version":"0.8", "tls_timeout_ms":6000,
+        "monitor_version":"0.9", "tls_timeout_ms":6000,
         "success_criteria":{"https":"any_http_status","websocket":"gateway_hello","dc":"tcp_connect","media":"verified_image"},
         "scope":"application_session", "generated_at_ms":snapshot.generated_at_ms,
         "stage_ms_format":["sum_ms","sample_count"], "targets": &*rows
@@ -294,10 +294,13 @@ pub fn network_monitor_start(
             let mode = format!("DPI Lab: {}; Reference: {}", if lab["active"].as_bool() == Some(true) { format!("{} / {}", lab["mode"], lab["scope"]) } else { "off".into() }, if reference["active"].as_bool() == Some(true) { reference["strategy"].to_string() } else { "off".into() });
             let lab_state = task_app.state::<crate::dpi_lab::LabState>();
             let direct = lab_state.rnmd_status().await;
+            let controller = direct.controller.as_ref().filter(|_| direct.active);
+            let plan = controller.map(|ai| ai.begin(generation));
             let phase = if direct.active { "running" } else { "off" };
             let profile = if direct.active {
                 let pac = if direct.system_pac { "PAC" } else { "только монитор" };
-                format!("RNMD 0.6 · {} · {pac}", direct.mode())
+                let label = plan.map(|p| format!(" · {}", p.label())).unwrap_or_default();
+                format!("RNMD 0.7 · {}{label} · {pac}", direct.mode())
             } else if lab["active"].as_bool() == Some(true) || reference["active"].as_bool() == Some(true) {
                 format!("{mode} · RNMD off")
             } else {
@@ -319,10 +322,11 @@ pub fn network_monitor_start(
                         continue;
                     }
                     let mut record = serde_json::to_value(&snapshot).unwrap_or_default();
-                    record["monitor_version"] = serde_json::json!("0.8");
+                    record["monitor_version"] = serde_json::json!("0.9");
                     record["network_label"] = serde_json::json!(network);
                     record["dpi_mode"] = serde_json::json!(&mode);
-                    record["rnmd_version"] = serde_json::json!("0.6");
+                    record["rnmd_version"] = serde_json::json!("0.7");
+                    if let Some(plan) = plan { record["nvidia_plan"] = serde_json::json!(plan); }
                     record["tls_timeout_ms"] = serde_json::json!(6000);
                     record["app_bytes_down_session"] = serde_json::json!({
                         "googlevideo":current.googlevideo_app_bytes_down,
@@ -357,6 +361,7 @@ pub fn network_monitor_start(
                                 history.push(point);
                                 if history.len() > 120 { history.remove(0); }
                             }
+                            if let Some(ai) = controller { ai.finish(generation, &snapshot); }
                             let summary_error = update_summary(&shared, &path, &snapshot, &mode).err();
                             if let Ok(mut latest) = shared.latest.lock() {
                                 // Cache only for the UI, after writing the original probes once.
@@ -406,7 +411,7 @@ pub fn network_monitor_start(
 }
 
 #[tauri::command]
-pub fn network_monitor_stop(state: State<'_, NetworkMonitorState>) -> NetworkMonitorView {
+pub async fn network_monitor_stop(app: AppHandle, state: State<'_, NetworkMonitorState>) -> Result<NetworkMonitorView, String> {
     state.shared.running.store(false, Ordering::SeqCst);
     state.shared.generation.fetch_add(1, Ordering::SeqCst);
     if let Ok(mut task) = state.shared.task.lock() {
@@ -414,7 +419,9 @@ pub fn network_monitor_stop(state: State<'_, NetworkMonitorState>) -> NetworkMon
             task.abort();
         }
     }
-    view(&state.shared)
+    let direct = app.state::<crate::dpi_lab::LabState>().rnmd_status().await;
+    if let Some(ai) = direct.controller { ai.pause(); }
+    Ok(view(&state.shared))
 }
 
 #[cfg(test)]

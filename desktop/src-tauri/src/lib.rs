@@ -13,6 +13,7 @@ mod network_monitor;
 mod monitor_report;
 mod monitor_media;
 mod direct_obfuscation;
+mod rnmd_ai;
 mod dpi;
 mod dpi_lab;
 mod double_split;
@@ -40,6 +41,10 @@ pub fn run() {
             settings::settings_load,
             settings::settings_save,
             diagnostics::diagnostics_run,
+            rnmd_ai::nvidia_key_present,
+            rnmd_ai::nvidia_save_key,
+            rnmd_ai::nvidia_delete_key,
+            rnmd_ai::nvidia_test,
             direct_obfuscation::direct_engine_status,
             direct_obfuscation::direct_engine_baseline,
             direct_obfuscation::direct_engine_start,

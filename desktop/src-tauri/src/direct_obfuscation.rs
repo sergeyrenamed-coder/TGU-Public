@@ -20,6 +20,7 @@ pub(crate) fn handshake_records(payload: &[u8], name_start: usize, name_len: usi
 #[serde(rename_all = "lowercase")]
 pub enum Profile {
     Control,
+    Nvidia,
     Rnmd,
     #[default]
     Paced,
@@ -29,6 +30,7 @@ impl Profile {
     pub fn id(self) -> &'static str {
         match self {
             Self::Control => "control",
+            Self::Nvidia => "nvidia",
             Self::Rnmd => "rnmd",
             Self::Paced => "paced",
         }
@@ -46,6 +48,9 @@ pub(crate) fn paced_chunks(record: &[u8]) -> std::slice::Chunks<'_, u8> {
 #[derive(Default, Serialize)]
 pub(crate) struct Transport {
     pub profile: Profile,
+    pub ai: Option<crate::rnmd_ai::View>,
+    #[serde(skip)]
+    pub controller: Option<std::sync::Arc<crate::rnmd_ai::Controller>>,
     pub googlevideo_app_bytes_down: u64,
     pub discord_app_bytes_down: u64,
     pub paced: u64,
@@ -116,6 +121,7 @@ pub async fn direct_engine_baseline(app: AppHandle) -> Result<DirectStatus, Stri
 #[tauri::command]
 pub async fn direct_engine_start(
     app: AppHandle, system_pac: Option<bool>, control: Option<bool>, profile: Option<Profile>,
+    nvidia_model: Option<String>, nvidia_opt_in: Option<bool>,
 ) -> Result<DirectStatus, String> {
     let _mode = dpi_reference::MODE_LOCK.lock().await;
     require_idle(&app).await?;
@@ -124,7 +130,12 @@ pub async fn direct_engine_start(
         Some(true) => Profile::Control,
         _ => Profile::Rnmd,
     });
-    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false), selected).await?;
+    let controller = if selected == Profile::Nvidia {
+        if nvidia_opt_in != Some(true) { return Err("Подтверди отправку сводных показателей в NVIDIA.".into()); }
+        let model = nvidia_model.ok_or("Выбери модель NVIDIA.")?;
+        Some(std::sync::Arc::new(crate::rnmd_ai::Controller::new(model)?))
+    } else { None };
+    dpi_lab::start_rnmd(app.clone(), system_pac.unwrap_or(false), selected, controller).await?;
     Ok(direct_engine_status(app).await)
 }
 

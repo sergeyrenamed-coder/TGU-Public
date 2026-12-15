@@ -192,6 +192,7 @@ impl GroupCounters {
 }
 #[derive(Default)]
 struct Counters {
+    ai: Option<Arc<crate::rnmd_ai::Controller>>,
     probes: Arc<ProbeRegistry>,
     groups:[GroupCounters;4],
     packet:Arc<PacketStats>,
@@ -226,12 +227,14 @@ pub struct LabStatus {
 const RNMD_MODE: u16 = 300;
 const RNMD_CONTROL: u16 = 301;
 const RNMD_PACED: u16 = 302;
+const RNMD_NVIDIA: u16 = 303;
 
 fn rnmd_profile(strategy: u16) -> Option<Profile> {
     match strategy {
         RNMD_MODE => Some(Profile::Rnmd),
         RNMD_CONTROL => Some(Profile::Control),
         RNMD_PACED => Some(Profile::Paced),
+        RNMD_NVIDIA => Some(Profile::Nvidia),
         _ => None,
     }
 }
@@ -248,6 +251,8 @@ impl LabState {
         let status = snapshot(Some(runtime));
         crate::direct_obfuscation::Transport {
             session: runtime.session,
+            controller: runtime.stats.ai.clone(),
+            ai: runtime.stats.ai.as_ref().map(|controller| controller.view()),
             profile,
             control: profile == Profile::Control,
             googlevideo_app_bytes_down: runtime.stats.groups[2].app_bytes_down.load(Ordering::Relaxed),
@@ -268,6 +273,7 @@ impl LabState {
     pub async fn stop(&self) {
         let mut state = self.0.lock().await;
         if let Some(r) = state.as_mut() {
+            if let Some(ai) = &r.stats.ai { ai.close(); }
             if !r.job.is_finished() {
                 r.stats.reason("Остановлено.");
                 r.job.abort();
@@ -387,11 +393,16 @@ async fn first_record(src: &mut TcpStream, dst: &mut TcpStream, host: &str, m: M
     let valid = allowed(host) && sni(&b).is_some_and(|(_, name)| name.eq_ignore_ascii_case(host));
     if m == Mode::Paced && valid {
         let began = Instant::now();
-        let chunks = paced_chunks(&b);
+        let (chunks, gap) = if let Some(controller) = &stats.ai {
+            let plan = controller.plan();
+            (b.chunks(plan.chunk_size(b.len())), Duration::from_millis(plan.gap_ms.into()))
+        } else {
+            (paced_chunks(&b), WRITE_GAP)
+        };
         let count = chunks.len();
         for (index, chunk) in chunks.enumerate() {
-            if index > 0 {
-                tokio::time::sleep(WRITE_GAP).await;
+            if index > 0 && !gap.is_zero() {
+                tokio::time::sleep(gap).await;
             }
             write_up(dst, chunk, stats, trace).await?;
             stats.writes.fetch_add(1, Ordering::Relaxed);
@@ -647,22 +658,28 @@ pub async fn dpi_lab_start(app: AppHandle, strategy: u16, system_pac: Option<boo
     if app.state::<crate::dpi_reference::ReferenceState>().active().await {return Err("Сначала останови эталонный движок.".into());}
     let m = mode(strategy)?;
     let scope=Scope::parse(scope.as_deref().unwrap_or("youtube"))?;
-    start_transport(app, strategy, m, scope, system_pac.unwrap_or(false)).await
+    start_transport(app, strategy, m, scope, system_pac.unwrap_or(false), None).await
 }
 
 // Both entry points hold MODE_LOCK so a start cannot race logout or another engine.
-pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool, profile: Profile) -> Result<(), String> {
+pub(crate) async fn start_rnmd(app: AppHandle, system_pac: bool, profile: Profile,
+    ai: Option<Arc<crate::rnmd_ai::Controller>>) -> Result<(), String> {
+    if (profile == Profile::Nvidia) != ai.is_some() {
+        return Err("Проверь параметры режима NVIDIA.".into());
+    }
     let (strategy, mode) = match profile {
         Profile::Control => (RNMD_CONTROL, Mode::Direct),
         Profile::Rnmd => (RNMD_MODE, Mode::Rnmd),
         Profile::Paced => (RNMD_PACED, Mode::Paced),
+        Profile::Nvidia => (RNMD_NVIDIA, Mode::Paced),
     };
-    start_transport(app, strategy, mode, Scope::All, system_pac).await?;
+    start_transport(app, strategy, mode, Scope::All, system_pac, ai).await?;
     Ok(())
 }
 
 async fn start_transport(
     app: AppHandle, strategy: u16, m: Mode, scope: Scope, system_pac: bool,
+    ai: Option<Arc<crate::rnmd_ai::Controller>>,
 ) -> Result<LabStatus, String> {
     let state = app.state::<LabState>();
     let mut r = state.0.lock().await;
@@ -677,9 +694,10 @@ async fn start_transport(
     let guard=if system_pac {
         Some(crate::system_pac::Guard::enable(&app,pac_note.clone())?)
     }else{None};
-    let stats = Arc::new(Counters::default());
+    let stats = Arc::new(Counters { ai, ..Default::default() });
     let rnmd = rnmd_profile(strategy).is_some();
     stats.reason(match strategy {
+        RNMD_NVIDIA => "NVIDIA · тест параметров отправки. Консоль открыта в мониторе.",
         RNMD_PACED => "Первая запись TLS отправляется частями с паузами.",
         RNMD_CONTROL => "Контрольный прокси запущен. TLS передаётся без изменений.",
         RNMD_MODE => "RNMD Direct запущен.",
@@ -722,6 +740,7 @@ async fn start_transport(
                 }
             }
         }
+        if let Some(ai) = &task_stats.ai { ai.close(); }
         sessions.shutdown().await;
         drop(guard);
     });
@@ -885,18 +904,30 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn nvidia_plan_changes_write_count_and_preserves_bytes() {
+        verify_plan(Mode::Paced, "discord.com", true, true).await;
+    }
+
     async fn verify_stream(mode: Mode, host: &str, paced: bool) {
+        verify_plan(mode, host, paced, false).await;
+    }
+
+    async fn verify_plan(mode: Mode, host: &str, paced: bool, nvidia: bool) {
         let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let mut client = TcpStream::connect(proxy.local_addr().unwrap()).await.unwrap();
         let (mut incoming, _) = proxy.accept().await.unwrap();
         let mut outgoing = TcpStream::connect(origin.local_addr().unwrap()).await.unwrap();
         let (mut server, _) = origin.accept().await.unwrap();
-        let stats = Counters::default();
+        let stats = Counters {
+            ai: nvidia.then(|| Arc::new(crate::rnmd_ai::Controller::fixture())),
+            ..Default::default()
+        };
         let group = &stats.groups[group_index("discord.com")];
         let trace = ProbeTrace::new();
         let mut input = hello("discord.com");
-        let chunks = paced_chunks(&input).len();
+        let chunks = if nvidia { 3 } else { paced_chunks(&input).len() };
         input.extend_from_slice(b"following bytes");
         client.write_all(&input).await.unwrap();
         client.shutdown().await.unwrap();

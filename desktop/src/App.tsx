@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { DEFAULT_MODEL, NvidiaConsole, NvidiaSettings, type AiView } from "./RnmdAi";
 import { MonitorPanel, NetworkPicker, type TrafficPoint, type Report, type ExtendedCheck } from "./MonitorPanel";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
@@ -42,13 +43,15 @@ type EngineStatus = {
   standby_count: number;
   standby_scanning: boolean;
 };
-type DirectProfile = "control" | "rnmd" | "paced";
+type DirectProfile = "control" | "rnmd" | "paced" | "nvidia";
 const profileLabels: Record<DirectProfile, string> = {
+  nvidia: "NVIDIA · тест",
   paced: "Отправка частями",
   control: "Контрольный прокси",
   rnmd: "Обработка TLS 0.2"
 };
 type DirectStatus = {
+  ai: AiView | null;
   googlevideo_app_bytes_down: number;
   discord_app_bytes_down: number;
   profile: DirectProfile;
@@ -272,6 +275,8 @@ function App() {
   const [networkLabel, setNetworkLabel] = useState("Без метки");
   const [routeWindows, setRouteWindows] = useState(false);
   const [profile, setProfile] = useState<DirectProfile>("paced");
+  const [aiModel, setAiModel] = useState(DEFAULT_MODEL);
+  const [aiConsent, setAiConsent] = useState(false);
   const [directBusy, setDirectBusy] = useState(false);
   const [directError, setDirectError] = useState("");
   async function directCommand(command: "start" | "stop" | "baseline") {
@@ -279,11 +284,22 @@ function App() {
     setDirectError("");
     try {
       const status = await invoke<DirectStatus>("direct_engine_" + command,
-        command === "start" ? { systemPac: routeWindows, profile } : undefined);
+        command === "start" ? { systemPac: routeWindows, profile,
+          nvidiaOptIn: profile === "nvidia" && aiConsent,
+          nvidiaModel: profile === "nvidia" ? aiModel.trim() : null } : undefined);
       setDirect(status);
       if (command === "start" && status.active) {
-        setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start", { network: networkLabel }));
+        setAiConsent(false);
         setSection("network-monitor");
+        try {
+          setNetworkMonitor(await invoke<NetworkMonitorView>("network_monitor_start", { network: networkLabel }));
+        } catch (error) {
+          if (profile === "nvidia") {
+            setDirect(await invoke<DirectStatus>("direct_engine_stop"));
+            setSection("direct-engine");
+          }
+          throw error;
+        }
       }
     } catch (error) {
       setDirectError(String(error));
@@ -687,7 +703,7 @@ function App() {
           </section>
           <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>TLS Lab — локальный прокси</h3><p>{lab?.active ? "Запущен" : "Выключен"} · только выбранные домены через PAC</p></div><button className="button primary" disabled={labBusy || refBusy || reference?.active || !rnmdAccount?.has_tgu_plus} onClick={() => void toggleLab()}>{labBusy ? "…" : lab?.active ? "Выключить" : "Включить"}</button></div>
-            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}>{lab?.mode === 300 && <option value={300}>RNMD Direct</option>}{lab?.mode === 301 && <option value={301}>RNMD · контроль</option>}{lab?.mode === 302 && <option value={302}>RNMD · отправка частями</option>}<option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option><option value={200}>RNMD DoubleSplit · TLS 128 / TCP 64 B</option><option value={201}>RNMD TCP Only · неизменённый TLS</option><option value={202}>RNMD Hybrid Engine · авто-сравнение</option></select></label>
+            <label className="form-field"><span>Стратегия TLS</span><select disabled={lab?.active || labBusy} value={lab?.active ? lab.mode : strategy} onChange={e => setStrategy(Number(e.target.value))}>{lab?.mode === 300 && <option value={300}>RNMD Direct</option>}{lab?.mode === 301 && <option value={301}>RNMD · контроль</option>}{lab?.mode === 302 && <option value={302}>RNMD · отправка частями</option>}{lab?.mode === 303 && <option value={303}>RNMD · NVIDIA</option>}<option value={0}>Direct (контроль)</option>{[2,4,8,16,32,64,128,256,512,1024].map(n => <option key={n} value={n}>TLS Micro {n} B</option>)}<option value={104}>Combined SNI · все целевые домены</option><option value={200}>RNMD DoubleSplit · TLS 128 / TCP 64 B</option><option value={201}>RNMD TCP Only · неизменённый TLS</option><option value={202}>RNMD Hybrid Engine · авто-сравнение</option></select></label>
             {[200,201,202].includes(lab?.active ? lab.mode : strategy) && <p>Эксперимент WinDivert: запусти TGU от имени администратора. Перехват только начальных данных собственных соединений прокси. Zapret не нужен.</p>}
             <label className="form-field"><span>Область TLS / Hybrid</span><select disabled={lab?.active || labBusy || strategy===0 || strategy===104} value={lab?.active ? lab.scope : microScope} onChange={e=>setMicroScope(e.target.value)}><option value="youtube">Весь YouTube (включая GoogleVideo)</option><option value="media">Только GoogleVideo</option><option value="discord">Только Discord</option><option value="all">YouTube + Discord</option><option value="legacy">Старый режим: GoogleVideo Micro, остальные Combined</option></select></label>
             <p>В новых областях остальные целевые домены идут без фрагментации. example.com всегда Direct. Режимы Direct и Combined не зависят от области Micro.</p>
@@ -738,14 +754,14 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.6</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.7</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
             <div className="panel-heading">
               <h3>{direct?.active ? "Движок запущен" : "Подключение"}</h3>
               <button className="button primary"
-                disabled={directBusy || !direct || (!direct.active && !rnmdAccount?.has_tgu_plus)}
+                disabled={directBusy || !direct || (!direct.active && (!rnmdAccount?.has_tgu_plus || (profile === "nvidia" && !aiConsent)))}
                 onClick={() => void directCommand(direct?.active ? "stop" : "start")}>
                 <Power size={14}/>{directBusy ? "Подожди…" : direct?.active ? "Остановить RNMD" : "Запустить и проверить"}
               </button>
@@ -757,12 +773,15 @@ function App() {
               <span>Режим локального прокси</span>
               <select disabled={directBusy || direct?.active}
                 value={direct?.active ? direct.profile : profile}
-                onChange={event => setProfile(event.target.value as DirectProfile)}>
+                onChange={event => { setProfile(event.target.value as DirectProfile); setAiConsent(false); }}>
+                <option value="nvidia">NVIDIA · эксперимент с API</option>
                 <option value="paced">Отправка частями · пауза 10 мс</option>
                 <option value="control">Контроль · HTTPS без изменения TLS</option>
                 <option value="rnmd">RNMD · обработка ClientHello из версии 0.2</option>
               </select>
             </label>
+            {!direct?.active && profile === "nvidia" && <NvidiaSettings locked={directBusy} model={aiModel}
+              setModel={setAiModel} consent={aiConsent} setConsent={setAiConsent}/>}
             {(direct?.active ? direct.profile : profile) === "paced" &&
               <p>Прокси передаёт начало TLS-соединения за несколько записей в сокет, сохраняя исходные байты. Дальше данные идут без добавленных пауз.</p>}
             <p>Монитор сравнит два маршрута для девяти доменов каждые 10 секунд. На TLS отводится 6 секунд. При запуске и примерно раз в минуту проверяются IPv4, IPv6, загрузка двух изображений и Discord WebSocket без авторизации.</p>
@@ -774,8 +793,8 @@ function App() {
             {directError && <p role="alert">{directError}</p>}
             {direct && direct.session > 0 && <dl className="direct-details">
               <div><dt>Соединения</dt><dd>{direct.connected}</dd></div>
-              {direct.profile === "paced"
-                ? <div><dt>Отправлено частями</dt><dd>{direct.paced}</dd></div>
+              {direct.profile === "paced" || direct.profile === "nvidia"
+                ? <div><dt>Обработано записей TLS</dt><dd>{direct.paced}</dd></div>
                 : <div><dt>Изменённые ClientHello</dt><dd>{direct.modified}</dd></div>}
               <div><dt>Ответы сервера</dt><dd>{direct.responses}</dd></div>
             </dl>}
@@ -785,9 +804,10 @@ function App() {
             </div>
             {direct?.baseline && <p>Базовый замер · HTTPS {direct.baseline.network_successes}/{direct.baseline.network_total} · DC {direct.baseline.dc_successes}/{direct.baseline.dc_total}</p>}
           </section>
+          {direct?.ai && direct.active && <NvidiaConsole ai={direct.ai} active={true} running={!!networkMonitor?.running}/>}
         </> : section === "network-monitor" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor 0.8</h1><p>Автономная проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
+            <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor 0.9</h1><p>Проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
             <div className="monitor-actions">
               <button className="button secondary" disabled={networkMonitorBusy} onClick={() => void refreshNetworkMonitor()}><RefreshCw size={14}/>Обновить</button>
               {networkMonitor?.running
@@ -809,10 +829,11 @@ function App() {
             <div className="monitor-export-path">{networkMonitor?.output_path ?? "Путь появится после первого запуска"}</div>
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
           </section>
+          {direct?.ai && <NvidiaConsole ai={direct.ai} active={direct.active} running={!!networkMonitor?.running}/>}
           {direct?.active && <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>{profileLabels[direct.profile]} · {direct.system_pac ? "Windows PAC" : "только проверка"}</h3>
-              <p>{direct.profile === "paced"
-                ? "Соединений с отправкой частями · " + direct.paced
+              <p>{direct.profile === "paced" || direct.profile === "nvidia"
+                ? "Обработано записей TLS · " + direct.paced
                 : "Изменено ClientHello за сеанс · " + direct.modified}</p></div>
               <button className="button secondary" disabled={directBusy} onClick={() => void directCommand("stop")}>Остановить RNMD</button>
             </div>
