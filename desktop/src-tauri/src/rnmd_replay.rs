@@ -56,6 +56,26 @@ struct Tape {
 }
 
 impl Tape {
+    // Reproducible, deliberately artificial workload. No network identifiers.
+    fn synthetic() -> Self {
+        let mut tape = Self::default();
+        for tick in 0..36 {
+            let frame = std::array::from_fn(|i| {
+                std::array::from_fn(|link| {
+                    let step = tick + 3*i;
+                    let slow = (step / 6) % 2 == link;
+                    let tls = !(slow && step % 6 < 3);
+                    let ok = tls && (step + link * 7) % 13 != 0;
+                    let jitter = ((step * 29 + link * 17) % 56) as i64;
+                    let ms = if !tls { 6000 } else if slow { 520 + jitter } else { 110 + jitter };
+                    Reading { ms, tls, ok }
+                })
+            });
+            tape.frames.push_back(frame);
+        }
+        tape
+    }
+
     fn append(&mut self, row: &Value) {
         if row["rnmd_active"].as_bool() != Some(true) { return; }
         let Some(id) = row["rnmd_session"].as_u64() else { return; };
@@ -106,6 +126,7 @@ pub struct View {
     running: bool,
     status: String,
     calls: usize,
+    synthetic: bool,
     cycles: usize,
     excluded: usize,
     controls: [Stats;2],
@@ -133,6 +154,13 @@ impl Replay {
         };
         Self { frames, split, view, paths: vec![] }
     }
+    fn distinguishable(&self) -> bool {
+        // The held-out suffix must have no effect on the decision to query NVIDIA.
+        self.frames[1..self.split].iter().flatten().any(|[a,b]| {
+            a.ok != b.ok || a.tls != b.tls || (a.ok && b.ok && a.ms != b.ms)
+        })
+    }
+
     fn request(&self, model: &str) -> Value {
         let feedback: Vec<_> = self.view.attempts.iter().map(|a|
             json!({"metrics":a.result,"issue":a.issue})).collect();
@@ -235,11 +263,22 @@ fn update(shared: &Mutex<Job>, next: &View) {
     if job.view.id == next.id && job.view.running { job.view = next.clone(); }
 }
 
-async fn run(app: AppHandle, model: String, shared: &Mutex<Job>, id: u64) -> Result<(), String> {
-    let path = crate::network_monitor::export_path(&app)?;
-    let tape = tokio::task::spawn_blocking(move || Tape::load(&path)).await
-        .map_err(|_| "Ошибка чтения данных монитора.".to_owned())??;
+async fn run(app: AppHandle, model: String, shared: &Mutex<Job>, id: u64, synthetic: bool) -> Result<(), String> {
+    let tape = if synthetic {
+        Tape::synthetic()
+    } else {
+        let path = crate::network_monitor::export_path(&app)?;
+        tokio::task::spawn_blocking(move || Tape::load(&path)).await
+            .map_err(|_| "Ошибка чтения данных монитора.".to_owned())??
+    };
     let mut replay = Replay::new(tape, id);
+    replay.view.synthetic = synthetic;
+    if !replay.distinguishable() {
+        replay.view.running = false;
+        replay.view.status = "На циклах для подбора оба маршрута равны по всем критериям. Запросов к NVIDIA не было. Для проверки генерации выбери учебный стенд.".into();
+        update(shared, &replay.view);
+        return Ok(());
+    }
     let owner = crate::dpi_lab::authorized(&app, None).await?;
     for index in 0..LIMIT {
         if index != 0 {
@@ -270,16 +309,16 @@ async fn run(app: AppHandle, model: String, shared: &Mutex<Job>, id: u64) -> Res
 }
 
 #[tauri::command]
-pub fn replay_start(app: AppHandle, state: State<'_, ReplayState>, model: String, consent: bool) -> Result<View,String> {
+pub fn replay_start(app: AppHandle, state: State<'_, ReplayState>, model: String, consent: bool, synthetic: bool) -> Result<View,String> {
     if !consent { return Err("Подтверди отправку сводки в NVIDIA.".into()); }
     crate::rnmd_ai::validate_model(&model)?;
     let shared = state.0.clone();
     let mut job = state.0.lock().unwrap_or_else(|e| e.into_inner());
     if job.view.running { return Err("Симуляция уже идёт.".into()); }
     let id = job.view.id + 1;
-    job.view = View { id, running:true, status:"Читаю парные замеры…".into(), ..View::default() };
+    job.view = View { id, synthetic, running:true, status:"Готовлю данные симуляции…".into(), ..View::default() };
     job.handle = Some(tauri::async_runtime::spawn(async move {
-        if let Err(message) = run(app, model, &shared, id).await {
+        if let Err(message) = run(app, model, &shared, id, synthetic).await {
             let mut active = shared.lock().unwrap_or_else(|e| e.into_inner());
             if active.view.id == id && active.view.running {
                 active.view.running = false;
@@ -311,6 +350,30 @@ mod tests {
         tape
     }
 
+    #[test]
+    fn replay_no_signal_skips_generation_without_examining_validation() {
+        let mut r = Replay::new(tape(),1);
+        for f in &mut r.frames[..r.split] {
+            for pair in f {
+                pair[0].ok = false;
+                pair[1].ok = false;
+            }
+        }
+        assert!(!r.distinguishable());
+        r.frames[1][0][0].tls = false;
+        assert!(r.distinguishable());
+    }
+    #[test]
+    fn replay_synthetic_never_requires_monitor_and_can_discriminate_programs() {
+        let mut r = Replay::new(Tape::synthetic(),1);
+        assert!(r.distinguishable());
+        r.try_code(Ok("0".into()));
+        r.try_code(Ok(DECIDE.into()));
+        assert!(r.view.attempts.iter().all(|a| a.result.is_some()));
+        assert_eq!(r.view.best,Some(1));
+        r.finish();
+        assert_eq!(r.view.validation.unwrap().total,108);
+    }
     #[test]
     fn replay_uses_previous_sample_and_real_interpreter_state() {
         let mut frames:Vec<_> = tape().frames.into();

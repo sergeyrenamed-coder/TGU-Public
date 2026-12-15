@@ -4,7 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 type Stats = { total: number; http: number; tls: number; success_ms: number; via_b: number };
 type Attempt = { code: string | null; result: Stats | null; issue: string | null };
 type Replay = {
-  id: number; running: boolean; status: string; calls: number; cycles: number; excluded: number;
+  id: number; synthetic: boolean; running: boolean; status: string; calls: number; cycles: number; excluded: number;
   controls: Stats[]; attempts: Attempt[]; best: number | null;
   validation: Stats | null; validation_controls: Stats[] | null;
 };
@@ -28,11 +28,12 @@ function Results({ title, data }: { title: string; data: Stats }) {
 export function RnmdReplay({ model, disabled }: { model: string; disabled: boolean }) {
   const [view, setView] = useState<Replay | null>(null);
   const [consent, setConsent] = useState(false);
+  const [synthetic, setSynthetic] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const owner = useRef(0);
   const mounted = useRef(false);
-  useEffect(() => { setConsent(false); }, [model, disabled]);
+  useEffect(() => { setConsent(false); }, [model, disabled, synthetic]);
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -70,7 +71,7 @@ export function RnmdReplay({ model, disabled }: { model: string; disabled: boole
         await invoke("replay_stop", { id: view.id });
         owner.current = 0;
       } else {
-        const data = await invoke<Replay>("replay_start", { model: model.trim(), consent });
+        const data = await invoke<Replay>("replay_start", { model: model.trim(), consent, synthetic });
         if (!mounted.current) {
           await invoke("replay_stop", { id: data.id });
           return;
@@ -84,8 +85,18 @@ export function RnmdReplay({ model, disabled }: { model: string; disabled: boole
   }
   return <section className="nv-answer replay">
     <div className="nv-heading"><b>Лаборатория кода · симуляция</b><span>Rhai · API {view?.calls ?? 0}/5</span></div>
-    <p>Модель пишет программы выбора маршрута для виртуальных соединений. Нужны минимум 6 полных циклов в последнем журнале RNMD. Запускать прокси для повтора не нужно.</p>
-    <small>A — напрямую, B — через RNMD. Исходные адреса и записи остаются на ПК. Программа видит прошлые результаты. Последняя треть циклов отложена для проверки. Изменения к сети не применяются.</small>
+    <p>Модель пишет программы выбора маршрута для виртуальных соединений. Изменения к сети Windows не применяются.</p>
+    <label className="form-field"><span>Источник данных</span>
+      <select value={synthetic ? "synthetic" : "monitor"} disabled={busy || view?.running}
+        onChange={e => setSynthetic(e.target.value === "synthetic")}>
+        <option value="monitor">Последний журнал RNMD</option>
+        <option value="synthetic">Учебный стенд · искусственные данные</option>
+      </select>
+    </label>
+    <small>{synthetic
+        ? "36 искусственных циклов с задержками и сбоями. Подходит для проверки генерации без журнала."
+        : "Нужно минимум 6 полных парных циклов. A — напрямую, B — через RNMD. При одинаковых результатах запросы не расходуются."}
+      {" "}Последняя треть циклов отложена для проверки. Критерии по порядку — HTTP 2xx, TLS, время успешных ответов.</small>
     {!view?.running && <label className="nv-consent">
       <input type="checkbox" checked={consent} disabled={disabled || busy} onChange={e => setConsent(e.currentTarget.checked)}/>
       <span>Разрешаю отправить в NVIDIA итоги симуляции и лучший сгенерированный код. До пяти запросов с интервалом 30 секунд.</span>
@@ -97,6 +108,7 @@ export function RnmdReplay({ model, disabled }: { model: string; disabled: boole
     </div>
     {error && <p className="nv-error" role="alert">{error}</p>}
     {view && view.id > 0 && <>
+      <p><b>{view.synthetic ? "Результат · искусственные данные" : "Результат · повтор журнала"}</b></p>
       <p role="status">{view.status}</p>
       {view.cycles > 0 && <small>Взято циклов {view.cycles} · исключено {view.excluded} · первый цикл задаёт исходные данные.</small>}
       {view.validation && view.validation_controls && view.best !== null && <div className="replay-final">
@@ -106,7 +118,7 @@ export function RnmdReplay({ model, disabled }: { model: string; disabled: boole
         <Results title={"Код №" + (view.best + 1)} data={view.validation}/>
         {view.validation.http === 0 && <p>Программа не получила ни одного HTTP 2xx на отложенных записях.</p>}
       </div>}
-      {view.attempts.length > 0 && <>
+      {view.cycles > 0 && <>
         <p>Подбор на первых циклах</p>
         <Results title="A" data={view.controls[0]}/><Results title="B" data={view.controls[1]}/>
         {view.attempts.map((a,i) => <details key={i}>
