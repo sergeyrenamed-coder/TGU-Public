@@ -1,12 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
-export const DEFAULT_MODEL = "meta/llama-3.3-70b-instruct";
+export const DEFAULT_MODEL = "nvidia/nemotron-3.5-super-vl-120b-a12b";
 
 export type AiView = {
   model: string;
   plan: { parts: number; gap_ms: number };
   calls: number; limit: number; waiting: boolean;
+  last_answer: { parts: number; gap_ms: number; reason: string; explanation?: string } | null;
+  problem: string | null;
+  suspended: boolean;
+  can_retry: boolean;
+  retry_queued: boolean;
   events: { at_ms: number; kind: string; text: string }[];
 };
 
@@ -79,7 +84,7 @@ export function NvidiaSettings({ model, setModel, locked, consent, setConsent }:
     {message && <p role="status">{message}</p>}
     {error && <p className="nv-error" role="alert">{error}</p>}
     <p>Для проверки API и запросов модели TGU использует системные настройки прокси Windows. Включать PAC в TGU для этого не нужно.</p>
-    <p>Тест начнётся с контрольной отправки. Модель выбирает от 1 до 16 записей и паузу от 0 до 15 мс для новых подключений. При ошибке включается контрольная отправка.</p>
+    <p>Тест начнётся с контрольной отправки. Модель выбирает от 1 до 16 записей и паузу от 0 до 15 мс для новых подключений. При ошибке включается контрольная отправка. Для ошибки формата предусмотрен один автоматический повтор в пределах общей квоты.</p>
     <p>До 5 запросов за запуск с интервалом от 30 секунд. Расходуется квота NVIDIA. Ключ хранится в Windows.</p>
     <label className="nv-consent">
       <input type="checkbox" checked={consent} disabled={!present || busy || locked || dirty || !model.trim()}
@@ -91,21 +96,55 @@ export function NvidiaSettings({ model, setModel, locked, consent, setConsent }:
 
 const labels: Record<string, string> = {
   start: "СТАРТ", stop: "СТОП", probe: "ЗАМЕР", wire: "ЗАПИСЬ", request: "ЗАПРОС",
-  model: "МОДЕЛЬ", action: "РЕЖИМ", error: "ОШИБКА", result: "ИТОГ", pause: "ПАУЗА", limit: "ЛИМИТ"
+  summary: "ПОЧЕМУ", retry: "ПОВТОР", model: "МОДЕЛЬ", action: "РЕЖИМ", error: "ОШИБКА", result: "ИТОГ", pause: "ПАУЗА", limit: "ЛИМИТ"
 };
 
-export function NvidiaConsole({ ai, running, active }: { ai: AiView; running: boolean; active: boolean }) {
+export function NvidiaConsole({ ai, running, active, session }: { ai: AiView; running: boolean; active: boolean; session: number }) {
+  const [retrying, setRetrying] = useState(false);
+  const [retryError, setRetryError] = useState("");
+  useEffect(() => {
+    if (!ai.can_retry) { setRetrying(false); setRetryError(""); }
+  }, [ai.can_retry, session]);
+  async function retry() {
+    setRetrying(true);
+    setRetryError("");
+    try {
+      await invoke("nvidia_retry", { session });
+    } catch (e) {
+      setRetryError(String(e));
+      setRetrying(false);
+    }
+  }
   const [follow, setFollow] = useState(true);
   const log = useRef<HTMLDivElement>(null);
   const last = ai.events.at(-1);
   useEffect(() => {
     if (follow && log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [last?.at_ms, last?.text, follow]);
-  const status = !active ? "Остановлен" : !running ? "Монитор на паузе" : ai.waiting ? "Ожидаю решение" : "Мониторинг";
+  const status = !active ? "Остановлен" : !running ? "Монитор на паузе" : ai.suspended ? "Запросы остановлены"
+    : ai.waiting ? "Ожидаю решение" : ai.retry_queued ? "Повтор запланирован"
+    : ai.calls >= ai.limit ? "Лимит достигнут" : "Мониторинг";
   return <section className="panel settings-panel nv-console">
     <div className="panel-heading"><div><h3>Консоль NVIDIA</h3><p>{ai.model} · {status}</p></div>
       <span className="state-pill">API {ai.calls}/{ai.limit}</span>
     </div>
+    {ai.last_answer && <div className="nv-answer">
+      <b>Объяснение модели</b>
+      <p>{ai.last_answer.explanation ?? "Модель вернула параметры без пояснения. Цель указана в журнале."}</p>
+      <details>
+        <summary>Показать проверенный JSON</summary>
+        <pre>{JSON.stringify(ai.last_answer, null, 2)}</pre>
+      </details>
+    </div>}
+    {ai.problem && <div className="nv-answer nv-issue" role="status">
+      <b>Причина отклонения</b>
+      <p>{ai.problem}</p>
+      {active && running && ai.retry_queued && <small>{ai.waiting ? "Отправлен повторный запрос." : "Повтор запланирован с учётом интервала в 30 секунд."}</small>}
+      {active && running && ai.can_retry && <button className="button secondary" disabled={retrying} onClick={() => void retry()}>
+        {retrying ? "Повтор запланирован…" : "Повторить запрос"}
+      </button>}
+      {retryError && <p role="alert">{retryError}</p>}
+    </div>}
     <div className="nv-heading"><span>До {ai.plan.parts} записей · пауза {ai.plan.gap_ms} мс</span>
       <label><input type="checkbox" checked={follow} onChange={e => setFollow(e.target.checked)}/> Автопрокрутка</label>
     </div>

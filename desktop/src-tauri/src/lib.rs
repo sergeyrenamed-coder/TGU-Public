@@ -15,6 +15,7 @@ mod monitor_media;
 mod direct_obfuscation;
 mod rnmd_ai;
 mod nvidia_http;
+mod nvidia_reply;
 mod dpi;
 mod dpi_lab;
 mod double_split;
@@ -46,6 +47,7 @@ pub fn run() {
             rnmd_ai::nvidia_save_key,
             rnmd_ai::nvidia_delete_key,
             rnmd_ai::nvidia_test,
+            rnmd_ai::nvidia_retry,
             direct_obfuscation::direct_engine_status,
             direct_obfuscation::direct_engine_baseline,
             direct_obfuscation::direct_engine_start,

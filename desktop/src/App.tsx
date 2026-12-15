@@ -754,7 +754,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.7.1</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.7.2</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">
@@ -804,7 +804,7 @@ function App() {
             </div>
             {direct?.baseline && <p>Базовый замер · HTTPS {direct.baseline.network_successes}/{direct.baseline.network_total} · DC {direct.baseline.dc_successes}/{direct.baseline.dc_total}</p>}
           </section>
-          {direct?.ai && direct.active && <NvidiaConsole ai={direct.ai} active={true} running={!!networkMonitor?.running}/>}
+          {direct?.ai && direct.active && <NvidiaConsole key={direct.session} session={direct.session} ai={direct.ai} active={true} running={!!networkMonitor?.running}/>}
         </> : section === "network-monitor" ? <>
           <div className="page-heading">
             <div><div className="eyebrow">RNMD / NETWORK OBSERVABILITY</div><h1>Network Monitor 0.9</h1><p>Проверка Telegram, YouTube, Discord и контрольных целей.</p></div>
@@ -829,7 +829,7 @@ function App() {
             <div className="monitor-export-path">{networkMonitor?.output_path ?? "Путь появится после первого запуска"}</div>
             <div className="panel-footer"><span>Хранение: local_export · Файл: network-monitor.jsonl · Ротация при 10 МБ</span><span>{networkMonitor?.latest ? new Date(networkMonitor.latest.generated_at_ms).toLocaleTimeString("ru-RU") : "Ожидание первого цикла"}</span></div>
           </section>
-          {direct?.ai && <NvidiaConsole ai={direct.ai} active={direct.active} running={!!networkMonitor?.running}/>}
+          {direct?.ai && <NvidiaConsole key={direct.session} session={direct.session} ai={direct.ai} active={direct.active} running={!!networkMonitor?.running}/>}
           {direct?.active && <section className="panel settings-panel">
             <div className="panel-heading"><div><h3>{profileLabels[direct.profile]} · {direct.system_pac ? "Windows PAC" : "только проверка"}</h3>
               <p>{direct.profile === "paced" || direct.profile === "nvidia"

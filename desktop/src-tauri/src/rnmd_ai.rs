@@ -1,7 +1,8 @@
 //! Optional NVIDIA test controller. No model output is interpreted as code or an address.
 use crate::diagnostics::{DiagnosticsSnapshot, NetworkCheck};
 use keyring::{Entry, Error as KeyError};
-use serde::{Deserialize, Serialize};
+use crate::nvidia_reply::{self, Decision, Failure};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     collections::VecDeque,
@@ -13,11 +14,12 @@ use tokio::sync::oneshot;
 const MAX_CALLS: u8 = 5;
 const PERIOD: Duration = Duration::from_secs(30);
 const STORE_ERROR: &str = "Не удалось открыть хранилище учётных данных Windows.";
-const BAD_REPLY: &str = "Ответ модели не прошёл проверку формата и диапазонов.";
 const NO_KEY: &str = "Сначала сохрани API-ключ NVIDIA в TGU.";
-const PROMPT: &str = r#"You are a connection quality controller for a local desktop test.
-Return exactly one JSON object with fields parts (integer 1..16), gap_ms (integer 0..15), reason (one of "baseline", "latency", "timeouts", "retries", "compare", "stable"). No other text.
-Each observation describes a batch of paired HTTPS probes. 'parts' is the requested number of writes of the first unchanged TLS record. 'gap_ms' is a delay between writes. For one write use gap_ms=0. Prioritize completed TLS, then HTTP 2xx, then lower latency and less overhead. HTTP errors are not service success. Use prior observed results to select a bounded next experiment. Do not claim a result. If no data is supplied return {"parts":1,"gap_ms":0,"reason":"baseline"}."#;
+const PROMPT: &str = r#"Return a single JSON object for a paired connection quality test, no markdown.
+Fields: parts (integer 1..16), gap_ms (integer 0..15), reason ("baseline", "latency", "timeouts", "retries", "compare", "stable"), explanation (a short user-facing sentence in Russian, under 240 characters). No additional fields.
+Summarize one observed fact and the purpose of the test. Exclude private reasoning, instructions, links, secrets and invented measurements. Never claim access is restored.
+The input contains paired HTTPS measurements. parts is the requested number of writes of the first unchanged TLS record. gap_ms is a delay between writes. For one write use gap_ms=0. Prioritize completed TLS, then HTTP 2xx, then lower latency. HTTP errors are not service success.
+When observations is empty return {"parts":1,"gap_ms":0,"reason":"baseline","explanation":"Проверка API без сетевых замеров. Параметры подключения не меняются."}."#;
 
 fn entry() -> Result<Entry, String> {
     Entry::new("com.rnmdteam.tgu.desktop.nvidia", "api-key-v1").map_err(|_| STORE_ERROR.into())
@@ -79,31 +81,6 @@ impl Plan {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Reply { parts: u8, gap_ms: u8, reason: String }
-
-type Decision = (Plan, &'static str);
-fn parse_response(body: &[u8]) -> Result<Decision, String> {
-    let root: Value = serde_json::from_slice(body).map_err(|_| BAD_REPLY)?;
-    let content = root.pointer("/choices/0/message/content").and_then(Value::as_str).ok_or(BAD_REPLY)?.trim();
-    let content = content.strip_prefix("```json").and_then(|s| s.strip_suffix("```")).unwrap_or(content);
-    let r: Reply = serde_json::from_str(content).map_err(|_| BAD_REPLY)?;
-    if !(1..=16).contains(&r.parts) || r.gap_ms > 15 || (r.parts == 1 && r.gap_ms != 0) {
-        return Err(BAD_REPLY.into());
-    }
-    let reason = match r.reason.as_str() {
-        "baseline" => "получить контрольный замер",
-        "latency" => "снизить задержку",
-        "timeouts" => "проверить влияние на таймауты",
-        "retries" => "проверить повторные передачи",
-        "compare" => "сравнить с предыдущей попыткой",
-        "stable" => "проверить стабильность результата",
-        _ => return Err(BAD_REPLY.into()),
-    };
-    Ok((Plan { parts: r.parts, gap_ms: r.gap_ms }, reason))
-}
-
 // Only this allowlist of numeric fields can enter the external request.
 #[derive(Clone, Default, Serialize)]
 struct Totals {
@@ -150,26 +127,43 @@ impl Observation {
     }
 }
 
-fn request_body(model: &str, data: &[Observation]) -> Value {
-    json!({
-        "model": model, "temperature": 0.1, "max_tokens": 160, "stream": false,
+fn request_body(model: &str, data: &[Observation], repair: bool) -> Value {
+    let mut body = json!({
+        "model": model, "temperature": 0.1, "max_tokens": 512, "stream": false,
         "messages": [
             {"role": "system", "content": PROMPT},
             {"role": "user", "content": json!({"observations":data}).to_string()}
         ]
-    })
+    });
+    if repair {
+        body["messages"][0]["content"] = json!(format!("{PROMPT}\nThe last answer failed validation. Return only the four JSON fields with a one-sentence public summary. Recheck integer ranges and use zero gap for one write."));
+    }
+    nvidia_reply::configure(&mut body, model);
+    body
 }
 
-async fn ask(model: &str, observations: &[Observation]) -> Result<Decision, String> {
+async fn ask(model: &str, observations: &[Observation], repair: bool) -> Result<Decision, Failure> {
     validate_model(model)?;
-    let bytes = crate::nvidia_http::post(key()?, request_body(model, observations)).await?;
-    parse_response(&bytes)
+    let secret = key()?;
+    let bytes = crate::nvidia_http::post(secret.clone(), request_body(model, observations, repair)).await?;
+    nvidia_reply::parse(&bytes, &secret)
 }
 
 #[tauri::command]
 pub async fn nvidia_test(model: String) -> Result<String, String> {
-    let (plan, _) = ask(&model, &[]).await?;
-    Ok(format!("API ответил через системный клиент. Формат проверен · {}. Настройки не изменены.", plan.label()))
+    let decision = ask(&model, &[], false).await.map_err(|e| e.message)?;
+    let note = decision.explanation.unwrap_or_default();
+    Ok(format!("API ответил. Формат проверен · {}. Настройки не изменены. {note}", decision.plan.label()))
+}
+
+#[tauri::command]
+pub async fn nvidia_retry(app: tauri::AppHandle, session: u64) -> Result<(), String> {
+    use tauri::Manager;
+    let direct = app.state::<crate::dpi_lab::LabState>().rnmd_status().await;
+    if !direct.active || direct.session != session { return Err("Сеанс уже завершён.".into()); }
+    let controller = direct.controller.ok_or("Выбери режим NVIDIA.")?;
+    controller.state().resume()?;
+    Ok(())
 }
 
 #[derive(Clone, Serialize)]
@@ -179,11 +173,16 @@ pub struct Event { at_ms: u64, kind: &'static str, text: String }
 pub struct View {
     model: String, plan: Plan, calls: u8, limit: u8, waiting: bool,
     events: VecDeque<Event>,
+    last_answer: Option<Decision>,
+    problem: Option<String>,
+    suspended: bool,
+    retry_queued: bool,
+    can_retry: bool,
 }
 
 struct Pending {
     task: tokio::task::JoinHandle<()>,
-    rx: oneshot::Receiver<Result<Decision, String>>,
+    rx: oneshot::Receiver<Result<Decision, Failure>>,
 }
 impl Drop for Pending {
     fn drop(&mut self) { self.task.abort(); }
@@ -195,7 +194,6 @@ struct State {
     last_request: Option<Instant>,
     history: VecDeque<Observation>,
     closed: bool,
-    suspended: bool,
     monitor_id: Option<u64>,
     cycles: u64,
     concluded: bool,
@@ -213,27 +211,60 @@ impl State {
         self.view.waiting = false;
     }
 
-    fn apply(&mut self, result: Result<Decision, String>) {
+    fn apply(&mut self, result: Result<Decision, Failure>) {
         self.cancel();
-        if self.closed || self.suspended { return; }
+        if self.closed || self.view.suspended { return; }
+        let was_retry = self.view.retry_queued;
+        self.view.retry_queued = false;
+        self.view.can_retry = false;
         match result {
-            Ok((plan, reason)) => {
-                self.log("model", format!("NVIDIA · {}. Цель — {reason}.", plan.label()));
-                let changed = self.view.plan != plan;
-                self.view.plan = plan;
+            Ok(answer) => {
+                self.view.problem = None;
+                self.log("model", format!("NVIDIA · {}. Цель — {}.", answer.plan.label(), answer.goal));
+                if let Some(summary) = &answer.explanation {
+                    self.log("summary", summary.clone());
+                }
+                let changed = self.view.plan != answer.plan;
+                self.view.plan = answer.plan;
+                self.view.last_answer = Some(answer);
                 self.log("action", if changed { "Применено к новым подключениям.".into() }
                     else { "Оставлены текущие параметры.".into() });
             }
             Err(error) => {
                 self.view.plan = Plan::BASE;
-                self.suspended = true;
-                self.log("error", format!("{error} Контрольный режим. Запросы остановлены до перезапуска RNMD."));
+                self.view.last_answer = None;
+                self.view.problem = Some(error.message.clone());
+                self.log("error", format!("{} Контрольная отправка.", error.message));
+                if error.format && !was_retry && self.view.calls < MAX_CALLS {
+                    self.view.retry_queued = true;
+                    self.log("retry", "Запрошу исправленный JSON в следующий доступный интервал. Повтор входит в лимит.".into());
+                } else {
+                    self.view.suspended = true;
+                    self.view.can_retry = error.format && self.view.calls < MAX_CALLS;
+                    self.log("pause", if self.view.calls >= MAX_CALLS {
+                        "Лимит запросов исчерпан.".into()
+                    } else if self.view.can_retry {
+                        "Автоповтор не помог. Доступен ручной повтор.".into()
+                    } else { "Автозапросы остановлены до перезапуска RNMD.".into() });
+                }
             }
         }
     }
 
+    fn resume(&mut self) -> Result<(), String> {
+        if self.closed || self.monitor_id.is_none() || !self.view.suspended || !self.view.can_retry
+            || self.pending.is_some() || self.view.calls >= MAX_CALLS {
+            return Err("Повтор сейчас недоступен. Проверь состояние монитора и лимит.".into());
+        }
+        self.view.suspended = false;
+        self.view.can_retry = false;
+        self.view.retry_queued = true;
+        self.log("retry", "Ручной повтор запланирован на ближайший доступный цикл.".into());
+        Ok(())
+    }
+
     fn due(&self) -> bool {
-        !self.closed && !self.suspended && self.pending.is_none() && self.view.calls < MAX_CALLS
+        !self.closed && !self.view.suspended && self.pending.is_none() && self.view.calls < MAX_CALLS
             && self.last_request.is_none_or(|t| t.elapsed() >= PERIOD)
     }
 
@@ -252,7 +283,7 @@ impl State {
         }
         if self.history.len() >= 24 { self.history.pop_front(); }
         self.history.push_back(item);
-        if self.view.calls >= MAX_CALLS && self.pending.is_none() && !self.concluded && !self.suspended {
+        if self.view.calls >= MAX_CALLS && self.pending.is_none() && !self.concluded && !self.view.suspended {
             self.concluded = true;
             self.log("limit", "Лимит теста исчерпан. Последние параметры сохранены до остановки RNMD. Монитор продолжает проверку.".into());
         }
@@ -270,9 +301,10 @@ impl Controller {
 
     fn init(model: String) -> Self {
         let mut state = State {
-            view: View { model, plan: Plan::BASE, calls: 0, limit: MAX_CALLS, waiting: false, events: VecDeque::new() },
+            view: View { model, plan: Plan::BASE, calls: 0, limit: MAX_CALLS, waiting: false, events: VecDeque::new(),
+                last_answer: None, problem: None, suspended: false, retry_queued: false, can_retry: false },
             pending: None, last_request: None, history: VecDeque::new(), closed: false,
-            suspended: false, monitor_id: None, cycles: 0, concluded: false,
+            monitor_id: None, cycles: 0, concluded: false,
         };
         state.log("start", "Контрольный замер · одна запись без пауз. Ожидаю результаты монитора.".into());
         Self(Mutex::new(state))
@@ -312,6 +344,7 @@ impl Controller {
             s.cancel();
             s.monitor_id = Some(generation);
             s.history.clear();
+            s.view.last_answer = None;
             s.view.plan = Plan::BASE;
             s.log("probe", "Новая серия замеров · без пауз.".into());
         }
@@ -319,7 +352,7 @@ impl Controller {
             match pending.rx.try_recv() {
                 Ok(decision) => s.apply(decision),
                 Err(oneshot::error::TryRecvError::Empty) => (),
-                Err(oneshot::error::TryRecvError::Closed) => s.apply(Err("Запрос прерван.".into())),
+                Err(oneshot::error::TryRecvError::Closed) => s.apply(Err(String::from("Запрос прерван.").into())),
             }
         }
         s.view.plan
@@ -339,7 +372,8 @@ impl Controller {
         s.last_request = Some(Instant::now());
         let index = s.view.calls;
         s.log("request", format!("Запрос NVIDIA {index}/{MAX_CALLS} · системный клиент · показатели {} циклов.", data.len()));
-        let task = tokio::spawn(async move { let _ = tx.send(ask(&model, &data).await); });
+        let repair = s.view.retry_queued;
+        let task = tokio::spawn(async move { let _ = tx.send(ask(&model, &data, repair).await); });
         s.pending = Some(Pending { task, rx });
     }
 }
@@ -348,7 +382,8 @@ impl Controller {
 impl Controller {
     pub(crate) fn fixture() -> Self {
         let c = Self::init("vendor/model".into());
-        c.state().apply(Ok((Plan { parts: 3, gap_ms: 1 }, "test")));
+        c.state().apply(Ok(Decision { plan: Plan { parts: 3, gap_ms: 1 }, reason: "compare".into(),
+            goal: "test", explanation: None }));
         c
     }
 }
@@ -370,9 +405,9 @@ mod tests {
             r#"{"parts":3,"gap_ms":1,"reason":"private"}"#,
             "private",
         ] {
-            assert_eq!(parse_response(&wrap(input)), Err(BAD_REPLY.into()));
+            assert!(nvidia_reply::parse(&wrap(input), "").is_err());
         }
-        let (plan, reason) = parse_response(&wrap(r#"{"parts":7,"gap_ms":2,"reason":"compare"}"#)).unwrap();
+        let Decision { plan, reason, .. } = nvidia_reply::parse(&wrap(r#"{"parts":7,"gap_ms":2,"reason":"compare"}"#), "").unwrap();
         assert_eq!(plan.parts, 7);
         assert!(!reason.contains("private"));
         assert!(validate_model("https://example.com").is_err());
@@ -392,8 +427,45 @@ mod tests {
         let item = Observation::new(&snapshot, Plan::BASE);
         assert_eq!(item.proxy.http_2xx, 0);
         assert_eq!(item.direct.tls_ok, 1);
-        let body = request_body("test/model", &[item]).to_string();
+        let body = request_body("test/model", &[item], false).to_string();
         for token in ["sensitive.example","192.0.2.1","PRIVATE","Bearer"] { assert!(!body.contains(token)); }
+    }
+
+    #[test]
+    fn nemotron_uses_schema_without_changing_other_backends() {
+        let body = request_body(nvidia_reply::NEMOTRON, &[], false);
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert_eq!(body["response_format"]["json_schema"]["schema"]["additionalProperties"], false);
+        assert!(body["messages"][0]["content"].as_str().unwrap().contains("explanation"));
+        let fallback = request_body("other/model", &[], true);
+        assert!(fallback.get("response_format").is_none());
+        assert!(fallback.get("chat_template_kwargs").is_none());
+    }
+
+    #[test]
+    fn format_repair_is_bounded_and_manual_retry_requires_active_monitor() {
+        let c = Controller::fixture();
+        c.begin(1);
+        let mut s = c.state();
+        let bad = || nvidia_reply::parse(&wrap("{}"), "");
+        s.view.calls = 1;
+        s.apply(bad());
+        assert!(s.view.retry_queued && !s.view.suspended);
+        assert!(s.resume().is_err());
+        s.view.calls += 1;
+        s.apply(bad());
+        assert!(s.view.can_retry && s.view.suspended && !s.due());
+        s.resume().unwrap();
+        assert!(s.due());
+        assert!(s.resume().is_err());
+        s.apply(nvidia_reply::parse(&wrap(r#"{"parts":2,"gap_ms":1,"reason":"compare","explanation":"Проверка задержки."}"#), ""));
+        assert!(s.view.problem.is_none() && !s.view.retry_queued);
+        assert!(s.view.last_answer.as_ref().unwrap().explanation.is_some());
+        assert!(!serde_json::to_string(&s.view).unwrap().contains("private"));
+        s.view.calls = MAX_CALLS;
+        s.apply(bad());
+        assert!(!s.due() && s.resume().is_err() && s.view.last_answer.is_none());
     }
 
     #[test]
@@ -407,7 +479,8 @@ mod tests {
         s.view.calls = MAX_CALLS;
         assert!(!s.due());
         s.view.calls = 1;
-        s.apply(Err(BAD_REPLY.into()));
+        s.apply(Err(String::from("HTTP 451").into()));
+        assert!(!s.view.can_retry && !s.view.retry_queued);
         assert_eq!(s.view.plan, Plan::BASE);
         assert!(!s.due());
         for i in 0..110 { s.log("probe", i.to_string()); }
@@ -422,7 +495,7 @@ mod tests {
             let (tx, rx) = oneshot::channel();
             let task = tokio::spawn(async {});
             c.state().pending = Some(Pending { task, rx });
-            tx.send(Ok((next, "test"))).unwrap();
+            tx.send(Ok(Decision { plan: next, goal: "test", reason: "compare".into(), explanation: None })).unwrap();
         };
         assert_eq!(c.begin(10), Plan::BASE);
         queue();
