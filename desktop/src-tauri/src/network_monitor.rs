@@ -300,7 +300,7 @@ pub fn network_monitor_start(
             let profile = if direct.active {
                 let pac = if direct.system_pac { "PAC" } else { "только монитор" };
                 let label = plan.map(|p| format!(" · {}", p.label())).unwrap_or_default();
-                format!("RNMD 0.7 · {}{label} · {pac}", direct.mode())
+                format!("RNMD 0.7.1 · {}{label} · {pac}", direct.mode())
             } else if lab["active"].as_bool() == Some(true) || reference["active"].as_bool() == Some(true) {
                 format!("{mode} · RNMD off")
             } else {
@@ -325,7 +325,7 @@ pub fn network_monitor_start(
                     record["monitor_version"] = serde_json::json!("0.9");
                     record["network_label"] = serde_json::json!(network);
                     record["dpi_mode"] = serde_json::json!(&mode);
-                    record["rnmd_version"] = serde_json::json!("0.7");
+                    record["rnmd_version"] = serde_json::json!("0.7.1");
                     if let Some(plan) = plan { record["nvidia_plan"] = serde_json::json!(plan); }
                     record["tls_timeout_ms"] = serde_json::json!(6000);
                     record["app_bytes_down_session"] = serde_json::json!({

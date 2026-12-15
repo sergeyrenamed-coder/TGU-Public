@@ -754,7 +754,7 @@ function App() {
           {!diagnostics && <div className="empty-state"><div className="empty-icon"><Activity size={20}/></div><b>Диагностика ещё не запускалась</b><span>Проверка покажет, какие домены и DC доступны из текущей сети. Она не меняет системные сетевые настройки.</span><button className="button secondary" disabled={diagnosticsRunning} onClick={() => void runDiagnostics()}>Запустить диагностику</button></div>}
         </> : section === "direct-engine" ? <>
           <div className="page-heading">
-            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.7</h1>
+            <div><div className="eyebrow">TGU+ / WINDOWS</div><h1>RNMD Direct 0.7.1</h1>
               <p>YouTube и Discord · HTTPS и WebSocket через локальный прокси</p></div>
           </div>
           <section className="panel settings-panel">

@@ -10,7 +10,6 @@ use std::{
 };
 use tokio::sync::oneshot;
 
-const ENDPOINT: &str = "https://integrate.api.nvidia.com/v1/chat/completions";
 const MAX_CALLS: u8 = 5;
 const PERIOD: Duration = Duration::from_secs(30);
 const STORE_ERROR: &str = "Не удалось открыть хранилище учётных данных Windows.";
@@ -163,33 +162,14 @@ fn request_body(model: &str, data: &[Observation]) -> Value {
 
 async fn ask(model: &str, observations: &[Observation]) -> Result<Decision, String> {
     validate_model(model)?;
-    let client = reqwest::Client::builder().https_only(true).no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(6)).timeout(Duration::from_secs(20))
-        .build().map_err(|_| "Не удалось создать клиент NVIDIA.")?;
-    let mut response = client.post(ENDPOINT).bearer_auth(key()?)
-        .json(&request_body(model, observations)).send().await.map_err(|e| {
-            if e.is_timeout() { "Нет ответа NVIDIA за 20 секунд." } else { "Ошибка подключения к NVIDIA." }
-        })?;
-    match response.status().as_u16() {
-        200 => {}
-        401 | 403 => return Err("NVIDIA отклонила ключ или доступ к модели.".into()),
-        400 | 404 | 422 => return Err("Проверь идентификатор и совместимость модели в NVIDIA.".into()),
-        429 => return Err("NVIDIA сообщила об ограничении запросов или квоты.".into()),
-        code => return Err(format!("Ошибка NVIDIA HTTP {code}.")),
-    }
-    let mut bytes = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|_| "Не удалось прочитать ответ NVIDIA.")? {
-        if bytes.len() + chunk.len() > 65536 { return Err(BAD_REPLY.into()); }
-        bytes.extend_from_slice(&chunk);
-    }
+    let bytes = crate::nvidia_http::post(key()?, request_body(model, observations)).await?;
     parse_response(&bytes)
 }
 
 #[tauri::command]
 pub async fn nvidia_test(model: String) -> Result<String, String> {
     let (plan, _) = ask(&model, &[]).await?;
-    Ok(format!("API ответил. Формат проверен · {}. Настройки не изменены.", plan.label()))
+    Ok(format!("API ответил через системный клиент. Формат проверен · {}. Настройки не изменены.", plan.label()))
 }
 
 #[derive(Clone, Serialize)]
@@ -358,7 +338,7 @@ impl Controller {
         s.view.waiting = true;
         s.last_request = Some(Instant::now());
         let index = s.view.calls;
-        s.log("request", format!("Запрос NVIDIA {index}/{MAX_CALLS} · агрегированные показатели {} циклов.", data.len()));
+        s.log("request", format!("Запрос NVIDIA {index}/{MAX_CALLS} · системный клиент · показатели {} циклов.", data.len()));
         let task = tokio::spawn(async move { let _ = tx.send(ask(&model, &data).await); });
         s.pending = Some(Pending { task, rx });
     }

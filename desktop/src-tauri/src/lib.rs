@@ -14,6 +14,7 @@ mod monitor_report;
 mod monitor_media;
 mod direct_obfuscation;
 mod rnmd_ai;
+mod nvidia_http;
 mod dpi;
 mod dpi_lab;
 mod double_split;

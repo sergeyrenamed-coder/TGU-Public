@@ -78,6 +78,7 @@ export function NvidiaSettings({ model, setModel, locked, consent, setConsent }:
     </div>
     {message && <p role="status">{message}</p>}
     {error && <p className="nv-error" role="alert">{error}</p>}
+    <p>Для проверки API и запросов модели TGU использует системные настройки прокси Windows. Включать PAC в TGU для этого не нужно.</p>
     <p>Тест начнётся с контрольной отправки. Модель выбирает от 1 до 16 записей и паузу от 0 до 15 мс для новых подключений. При ошибке включается контрольная отправка.</p>
     <p>До 5 запросов за запуск с интервалом от 30 секунд. Расходуется квота NVIDIA. Ключ хранится в Windows.</p>
     <label className="nv-consent">
